@@ -761,6 +761,9 @@ async function materialize(file, opts = {}) {
     if (bundleCands.length) {
       let fellBack = '';
       let anyProbed = false;   // 有没有任何一个 worker 真的判过"不认这个包"
+      // worker 的失败原因先存着，等主线程结果出来再决定发"已恢复"还是"真失败"：
+      //   在中间态就报红会让用户以为坏了（画面其实可能马上正常）。
+      let pendingWorkerError = '';
       for (const cand of bundleCands) {
         // 有内联字节就直投；否则把 URL 交给 worker 自己拉（主线程零字节搬运）。
         //   ?workerFetch=0 时故意先读一遍，用来量"改造前"那一段的耗时。
@@ -793,9 +796,16 @@ async function materialize(file, opts = {}) {
       //   交给下面的同步路径去给出正确的"没有插件能处理"错误，不该谎报成后台不可用
       if (!fellBack && !anyProbed) fellBack = '所有候选插件的 worker 都不可用';
       if (fellBack) {
-        // 降级**不静默**：明确告诉用户"后台解包用不了，接下来会卡数秒"
-        say.warn(`后台解包不可用（${fellBack}）—— 回落主线程解包，期间界面会卡住数秒`);
-        emit('unpack.worker-fallback', { rootId: file.rootId, rel: file.rel, error: fellBack });
+        // 降级**不静默**：告诉用户"后台解包用不了，接下来会卡数秒"。
+        // 但**不要把 worker 的原始异常原文塞进这句文案**：它通常只是"某个候选插件在这个包上失败"
+        //   （例如 live2d 插件撞到包内同名贴图），紧接着主线程很可能解包成功。
+        //   把 `ULB_ERR_MODEL_BUILD: ...` 这类原文摆在状态栏，用户看到的是"功能坏了"，
+        //   实际画面马上就出来了 —— 原文仍留在诊断事件的 detail 里，排查要看得到。
+        say.warn('后台解包不可用，回落主线程解包 —— 这次会慢几秒');
+        // worker 失败这件事**此刻还只是中间态**：下面主线程还会再试一次，很可能成功。
+        //   早先是在这里就 emit('unpack.worker-fallback', {error})，于是诊断面板先落一条带错误的事件，
+        //   哪怕随后主线程装好了也不会收回。现在先记住，等主线程结果出来再按「最终成败」发事件。
+        pendingWorkerError = fellBack;
       }
     }
     // 同步解压前让出一帧：DOM 改了但主线程随即冻住，浏览器不会给你渲染机会。
@@ -808,7 +818,22 @@ async function materialize(file, opts = {}) {
     const read = await ensureBytes();
     const got = await resolveViaProvider(file, read.bytes);
     if (mon.checkNow()) throw Object.assign(new Error(mon.reason()), { reason: 'memory-guard' });
-    if (!got.ok) throw Object.assign(new Error(got.message || '本地解包失败'), { reason: got.reason, passthrough: got });
+    if (!got.ok) {
+      // 主线程也失败 ⇒ 这才是**真失败**：把前面 worker 的失败原因一并带上，便于定位
+      if (pendingWorkerError) {
+        emit('unpack.worker-fallback', {
+          rootId: file.rootId, rel: file.rel, error: pendingWorkerError, finalError: got.message || got.reason || null,
+        });
+      }
+      throw Object.assign(new Error(got.message || '本地解包失败'), { reason: got.reason, passthrough: got });
+    }
+    if (pendingWorkerError) {
+      // 回退成功：worker 那次失败只是中间态。发一条**不带 error 字段**的恢复事件，
+      //   面板据此显示成信息而不是红字；worker 的原始原因留在 workerError 里供排查。
+      emit('unpack.worker-recovered', {
+        rootId: file.rootId, rel: file.rel, workerError: pendingWorkerError, provider: got.provider,
+      });
+    }
     return { ...got.res, provider: got.provider, src: 'local' };
   };
 
