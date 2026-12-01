@@ -25,6 +25,10 @@
 export const SURFACES = [
   { id: 'spine', kind: 'spine', label: 'Spine', badge: 'spine', stageMode: 'spine', overlay: null, overlayVisible: false, cameraKind: 'spine', deepLink: true },
   { id: 'live2d', kind: 'live2d', label: 'Live2D', badge: 'live2d', stageMode: 'live2d', overlay: 'canvas', overlayVisible: true, cameraKind: 'live2d', deepLink: true },
+  // 三维预留面：用来证明"新面能注册、相机语义能派发"，本身不含任何 3D 渲染。
+  //   默认不使用（没有内容类型会产出 kind=three），deepLink=false 表示不接受 ?model= 深链，
+  //   避免它被当成"可以用深链打开的面"而让用户撞到空实现。
+  { id: 'three', kind: 'three', label: '三维（预留）', badge: 'three', stageMode: 'three', overlay: null, overlayVisible: false, cameraKind: 'orbit-3d', deepLink: false },
 ];
 
 /** 按 kind 查（未知 → null） */

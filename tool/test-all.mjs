@@ -133,6 +133,9 @@ const SUITES = [
   //   放最前——契约级回归（卸载语义/画布挂载/分派规则）一旦破了，先在这里红，
   //   不用等到跑完几十分钟的交互套件才发现。
   { name: 'renderer-contract', runner: 'node-test', file: 'test/renderer-contract.test.mjs' },
+  // 相机语义分流：capabilities.camera 真的决定拖动走平移还是绕轨道转
+  //   （把分流改回写死必须变红 —— 它是"声明被消费"这件事唯一的守门人）
+  { name: 'camera-capability', runner: 'node-test', file: 'test/camera-capability.test.mjs' },
   { name: 'live2d-lifecycle', runner: 'node-test', file: 'test/live2d-lifecycle.test.mjs' },
   // VirtualFS 纯模块（注册/命中/归一化/revoke/重复注册/懒创建缓存/统计口径）：
   //   它是插件资源进渲染层的唯一通道，纯函数秒级，必须是契约级保护而非交互套件的副产品

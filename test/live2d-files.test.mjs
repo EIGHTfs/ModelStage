@@ -39,7 +39,8 @@ function loadTestHooks() {
   const body = `${grab('sameBytes')}\n${grab('putFile')}\nreturn { sameBytes, putFile };`;
   // 为什么走 vm 而不是 new Function：new Function 与 eval 同源，安全基线不允许；
   //   vm 沙箱是本项目插件测试的既有加载方式，作用域可控且能显式注入依赖。
-  const sandbox = { MIME_OCTET: 'application/octet-stream', console, Blob };
+  // 注入名必须与插件里 putFile 实际使用的常量名一致（改用新名后这里也要跟）
+  const sandbox = { DEFAULT_MIME_OCTET: 'application/octet-stream', console, Blob };
   vm.createContext(sandbox);
   return vm.runInContext(`(function(){ ${body} })()`, sandbox);
 }

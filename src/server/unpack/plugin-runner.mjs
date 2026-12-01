@@ -76,17 +76,51 @@ export function listProviderPlugins() {
 }
 
 /**
- * provider 集合的指纹段（写进解包缓存键，插件升级/增减时缓存自然失效）。
+ * 插件的**源码指纹**：`files[]` 里每个随包脚本的 size + mtime 摘要。
  *
- * 单插件时返回该插件 id —— 与历史硬编码值**逐字相同**，所以现有缓存不会因为这次通用化失效；
- * 多插件时才拼成 `a@1+b@2`（顺序无关，排序后拼）。
+ * 为什么需要它：providerFingerprint 原先只含 `id@version`，而 version 是插件作者
+ *   手写的声明值 —— 改了插件代码但没升版本时，解包缓存键不变，产物永远命中旧缓存。
+ *   这会造成"代码明明修好了、页面还是旧结果"，而且排查时看不到线索：缓存命中本身
+ *   是正常路径，日志里只有一句 hit。
+ *   把脚本 stat 计入后，"代码变了"本身就成为失效条件，不依赖作者记得升版本。
+ *
+ * exec 运行时（如 Python worker）的 `files` 通常为空，此时退到 `entry` —— 那才是
+ *   真正会被执行的入口脚本；不把它算进去等于漏掉整个插件。
+ */
+function pluginSourceStamp(meta) {
+  const list = Array.isArray(meta.files) && meta.files.length
+    ? meta.files
+    : (meta.entry ? [meta.entry] : []);
+  const parts = [];
+  for (const rel of list) {
+    // 两种形态并存：`files[]` 来自插件清单，**已带插件 id 前缀**（`<id>/lib/x.js`）；
+    //   `entry` 是裸文件名（`worker.py`）。混用拼接必然 ENOENT，所以两种都试。
+    const withId = path.join(PLUGINS_DIR, meta.id, rel);
+    const bare = path.join(PLUGINS_DIR, rel);
+    let st = null;
+    try { st = fs.statSync(withId); } catch { try { st = fs.statSync(bare); } catch { st = null; } }
+    if (!st) continue;                    // 缺文件交给装载阶段报错；这里只负责算指纹
+    parts.push(`${rel}:${st.size}:${Math.round(st.mtimeMs)}`);
+  }
+  return parts.join(',');
+}
+
+/**
+ * provider 集合的指纹段（写进解包缓存键：插件增减、升级、**源码变动**都会让它失效）。
+ *
+ * 形态 `<id>@<version>#<源码摘要>`；多插件时各自算出后排序拼接（顺序无关）。
  * @returns {string}
  */
 export function providerFingerprint() {
   const list = listProviderPlugins();
   if (!list.length) return 'none';
-  if (list.length === 1) return list[0].id;
-  return list.map((m) => `${m.id}@${m.version === null || m.version === undefined ? '0' : m.version}`).sort().join('+');
+  const seg = (m) => {
+    const v = m.version === null || m.version === undefined ? '0' : m.version;
+    const stamp = pluginSourceStamp(m);
+    return stamp ? `${m.id}@${v}#${stamp}` : `${m.id}@${v}`;
+  };
+  if (list.length === 1) return seg(list[0]);
+  return list.map(seg).sort().join('+');
 }
 
 /**

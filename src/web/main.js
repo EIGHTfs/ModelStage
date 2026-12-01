@@ -25,6 +25,7 @@ import { createSpineStage } from './spine/canvas.js';
 import { createStageSurface } from './render/surface.js';
 import { createSpineRenderer } from './render/spine.js';
 import { createLive2DRenderer } from './render/live2d.js';
+import { createThreeRenderer } from './render/demo-3d.js';
 import { createLive2DStage } from './live2d/stage.js';
 import { attachStageInteraction } from './render/interaction.js';
 import { dom, setStage, stage, state } from './app/context.js';
@@ -147,9 +148,16 @@ function initRenderer() {
   const surface = createStageSurface({ log: (message, level) => stageStatus(message, level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info') });
   surface.register(createSpineRenderer({ stage, onMsaa: applyMsaa }));
   surface.register(createLive2DRenderer({ live2d: ensureLive2DStage() }));
+  // 三维预留面：**注册但不激活**。没有任何内容类型会产出 kind='three'，
+  //   所以它不会改变用户可见的默认面；注册它的价值是让"新面插得进来"这件事
+  //   处于可运行状态（面元数据、注册校验、相机语义分派全链路都在位）。
+  surface.register(createThreeRenderer({
+    log: (message, level) => stageStatus(message, level === 'warn' ? 'warn' : 'info'),
+  }));
   // 就绪信号 renderer 阶段（契约 §三）：两面都注册完 = 已实例化；
   //   能力声明可读 = settled；能拿到 activeRenderer 且可下发设置 = interactive
-  markStage('renderer', 'mounted', { faces: 2 });
+  //   faces 取实际注册数（不写死，加面时诊断字段自动跟上）
+  markStage('renderer', 'mounted', { faces: typeof surface.renderers === 'function' ? surface.renderers().length : null });
   const twoFrames = (fn) => requestAnimationFrame(() => requestAnimationFrame(fn));
   twoFrames(() => {
     const caps = (() => { try { return surface.capabilities ? surface.capabilities() : null; } catch { return null; } })();
@@ -291,6 +299,19 @@ function cameraProxy() {
     zoomStep: forward('zoomStep'),
     zoomTo: forward('zoomTo'),
     panBy: forward('panBy'),
+    // 3D 面的相机用 orbitBy 表达"拖动 = 绕轨道转"；2D 面没有这个方法，
+    //   转发后取到 null，交互层据此判定该面不支持轨道语义（而不是猜一个近似动作）。
+    orbitBy: forward('orbitBy'),
+    /**
+     * 当前相机是否真的提供 orbitBy。
+     * 为什么要单独一个探针：门面是固定形状的代理，2D 相机上也存在 `orbitBy` 这个键
+     *   （转发后返回 null）。交互层若只看"有没有这个函数"，在 2D 面上会误判成支持轨道，
+     *   把拖动变成静默无效。探针让"支不支持"由真实相机决定。
+     */
+    hasOrbit: () => {
+      const cam = pick();
+      return !!(cam && typeof cam.orbitBy === 'function');
+    },
     reset: forward('reset'),
     scale: forward('scale'),
     note: forward('note'),
@@ -302,6 +323,19 @@ function cameraProxy() {
 function interactionStage() {
   return {
     camera: cameraProxy(),
+    /**
+     * 当前渲染面声明的相机语义（`capabilities.camera`）。
+     *
+     * 交付给交互层的是**值**而不是能力表：交互层只需知道"这一面是平面还是绕轨道"，
+     *   给它整份能力表会让它有机会去读与本层无关的字段。做成 getter 是因为切面后
+     *   语义会变，而交互层只在挂载时拿一次门面（每次调用现取才不会停在旧面上）。
+     */
+    get cameraCapability() {
+      const caps = state.surface && typeof state.surface.capabilities === 'function'
+        ? state.surface.capabilities()
+        : null;
+      return caps && typeof caps.camera === 'string' ? caps.camera : null;
+    },
     getView: (...args) => (stage && stage.getView ? stage.getView(...args) : null),
     setView: (...args) => (stage && stage.setView ? stage.setView(...args) : null),
     resetView: (...args) => (stage && stage.resetView ? stage.resetView(...args) : null),
@@ -318,7 +352,13 @@ function attachInteraction() {
   const target = (state.surface && state.surface.interactionTarget) || null;
   if (!target || !stage) return null;
   try {
-    detachInteraction = attachStageInteraction({ canvas: target, stage: interactionStage() });
+    detachInteraction = attachStageInteraction({
+      canvas: target,
+      stage: interactionStage(),
+      // 交互层的告警要有出口：相机缺能力（例如 3D 面没实现 orbitBy）时，
+      //   只写相机内部日志会静默（相机 logger 未挂），用户只看到"拖不动"。
+      options: { log: (message, level) => stageStatus(message, level === 'info' ? 'info' : 'warn') },
+    });
   } catch (err) {
     state.stageError = formatError(err);
   }

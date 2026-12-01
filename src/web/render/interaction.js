@@ -50,32 +50,93 @@ function midpoint(a, b) {
 }
 
 /**
- * 相机桥：把交互动作落到 stage.camera（薄转发），缺失时退到 stage 的兼容入口。
- * @param {object} stage
+ * 相机语义取值：来自渲染器声明的 `capabilities.camera`。
+ * 取值集合与契约文档一致，未知值一律按 2D 处理。
  */
-function createCameraBridge(stage) {
-  const camera = stage && stage.camera;
+export const CAMERA_SEMANTICS = Object.freeze({
+  ORTHO_2D: 'ortho-2d',
+  ORBIT_3D: 'orbit-3d',
+});
 
-  /** 日志：优先走相机入口的 note（与 stage-camera 同一路 CAMERA 日志） */
+/**
+ * 读舞台门面声明的相机语义。
+ *
+ * 为什么在这里归一而不是让调用方各自判断：门面上的取值直接来自渲染器声明的能力，
+ *   旧渲染面/旧门面可能压根没有这个字段，未来也可能出现新语义。把"缺失/未知 ⇒ 2D"
+ *   这条兜底钉在一个函数里，2D 面的既有行为才不会因为字段缺省而改变。
+ * 也支持传函数（门面动态取当前激活面的能力，切面后无需重建桥）。
+ *
+ * @param {object} stage
+ * @returns {'ortho-2d'|'orbit-3d'}
+ */
+export function readCameraSemantics(stage) {
+  const raw = stage && stage.cameraCapability;
+  let value = raw;
+  if (typeof raw === 'function') {
+    try { value = raw(); } catch { value = null; }
+  }
+  return value === CAMERA_SEMANTICS.ORBIT_3D ? CAMERA_SEMANTICS.ORBIT_3D : CAMERA_SEMANTICS.ORTHO_2D;
+}
+
+/**
+ * 相机是否真的支持轨道转动。
+ *
+ * 先问 `hasOrbit()`：门面是固定形状的代理，键总是存在（转发不存在的实现会返回 null），
+ *   只看键会让 2D 面被误判成 3D 面。真实相机没有探针时退回看方法本身。
+ * @param {object} camera
+ * @returns {boolean}
+ */
+function supportsOrbit(camera) {
+  if (camera && typeof camera.hasOrbit === 'function') {
+    try { return camera.hasOrbit() === true; } catch { return false; }
+  }
+  return !!(camera && typeof camera.orbitBy === 'function');
+}
+
+/**
+ * 相机桥：把交互动作落到 stage.camera（薄转发），缺失时退到 stage 的兼容入口。
+ *
+ * 为什么要按语义分策略：契约早已把 `capabilities.camera` 声明出来，但此前没人消费，
+ *   于是"拖动 = 平移"被写死在桥里，3D 面即使声明了 orbit 也只会平移。
+ *   这里把两种语义做成策略对象，桥只按当前面的声明选一个。
+ *
+ * **2D 策略的五个方法逐字保留改造前的实现**：滚轮一档 ±10%、拖动跟手、捏合中点平移、
+ *   复位重新 fit 全部依赖这条路径，任何"顺手优化"都会变成手感回归。
+ *
+ * @param {object} stage
+ * @param {{log?: (message: string, level?: 'info'|'warn') => void}} [options] 日志出口（缺省退到控制台）
+ */
+export function createCameraBridge(stage, options = {}) {
+  const camera = stage && stage.camera;
+  const outerLog = typeof options.log === 'function' ? options.log : null;
+
+  /**
+   * 日志：优先外部出口（应用侧的状态栏），其次相机自己的 note，最后控制台。
+   *
+   * 为什么要有控制台兜底：相机的 note 在没有挂 logger 时是静默的，
+   *   "这台相机不支持轨道转动"这类信息一旦静默，用户只看到"拖不动"，排查只能靠猜。
+   */
   function note(message, data) {
-    if (camera && typeof camera.note === 'function') {
-      try { camera.note(message, data); } catch { /* 日志失败不影响交互 */ }
+    if (outerLog) {
+      try { outerLog(message, data && data.level ? data.level : 'warn'); return; } catch { /* 落到下一档 */ }
     }
+    if (camera && typeof camera.note === 'function') {
+      try { camera.note(message, data); return; } catch { /* 落到下一档 */ }
+    }
+    try { console.warn(`[camera] ${message}`, data || ''); } catch { /* 日志失败不影响交互 */ }
   }
 
-  return {
-    note,
-    /** 缩放一档（dir=±1，由引擎处理 ±10% 与 clamp） */
+  /** 2D：拖动即平移，缩放作用在 userScale 上（改造前行为，禁止改动） */
+  const orthoStrategy = {
+    semantics: CAMERA_SEMANTICS.ORTHO_2D,
     zoomStep(dir) {
       if (camera && typeof camera.zoomStep === 'function') return camera.zoomStep(dir);
       return null;
     },
-    /** 缩放到绝对 userScale（捏合：起始 userScale × 距离比） */
     zoomTo(scale) {
       if (camera && typeof camera.zoomTo === 'function') return camera.zoomTo(scale);
       return null;
     },
-    /** 平移：原始屏幕像素差值 */
     panBy(dx, dy) {
       if (camera && typeof camera.panBy === 'function') return camera.panBy(dx, dy);
       // 回退：仅有 setView 的旧契约，本地累计后按绝对量下发（不做任何换算）
@@ -85,17 +146,70 @@ function createCameraBridge(stage) {
       }
       return null;
     },
-    /** 复位：交给引擎 resetCamera（重新 fit） */
     reset() {
       if (camera && typeof camera.reset === 'function') return camera.reset();
       if (typeof stage.resetView === 'function') return stage.resetView();
       return null;
     },
-    /** 当前 userScale（捏合起点用）；拿不到时返回 null */
     scale() {
       if (camera && typeof camera.scale === 'function') return camera.scale();
       return null;
     },
+  };
+
+  /**
+   * 3D：拖动 = 绕轨道转，其余（缩放/复位/读值）仍走统一相机。
+   *
+   * 相机没有 orbitBy 时不把它近似成 panBy：那样界面看起来"能拖"，但视角其实没转，
+   *   是最难发现的静默降级。这里只记一条日志并忽略，把"能力缺失"暴露出来。
+   */
+  const orbitStrategy = {
+    semantics: CAMERA_SEMANTICS.ORBIT_3D,
+    zoomStep(dir) {
+      if (camera && typeof camera.zoomStep === 'function') return camera.zoomStep(dir);
+      return null;
+    },
+    zoomTo(scale) {
+      if (camera && typeof camera.zoomTo === 'function') return camera.zoomTo(scale);
+      return null;
+    },
+    panBy(dx, dy) {
+      if (supportsOrbit(camera)) {
+        try { return camera.orbitBy(dx, dy); } catch (err) { note(`orbitBy 失败：${err && err.message}`); return null; }
+      }
+      note('orbit-3d：相机未提供 orbitBy，本次拖动已忽略', { dx, dy });
+      return null;
+    },
+    reset() {
+      if (camera && typeof camera.reset === 'function') return camera.reset();
+      if (typeof stage.resetView === 'function') return stage.resetView();
+      return null;
+    },
+    scale() {
+      if (camera && typeof camera.scale === 'function') return camera.scale();
+      return null;
+    },
+  };
+
+  /** 每次调用现取语义：切面后同一座桥自动切策略，不需要重建（重建会丢进行中的手势） */
+  function strategy() {
+    return readCameraSemantics(stage) === CAMERA_SEMANTICS.ORBIT_3D ? orbitStrategy : orthoStrategy;
+  }
+
+  return {
+    note,
+    /** 当前生效的相机语义（验收与排查读它） */
+    get semantics() { return readCameraSemantics(stage); },
+    /** 缩放一档（dir=±1，由引擎处理 ±10% 与 clamp） */
+    zoomStep(dir) { return strategy().zoomStep(dir); },
+    /** 缩放到绝对 userScale（捏合：起始 userScale × 距离比） */
+    zoomTo(scale) { return strategy().zoomTo(scale); },
+    /** 平移（2D）/ 绕轨道转（3D）：原始屏幕像素差值 */
+    panBy(dx, dy) { return strategy().panBy(dx, dy); },
+    /** 复位：交给引擎 resetCamera（重新 fit） */
+    reset() { return strategy().reset(); },
+    /** 当前 userScale（捏合起点用）；拿不到时返回 null */
+    scale() { return strategy().scale(); },
   };
 }
 
@@ -468,7 +582,7 @@ export function attachStageInteraction({ canvas, stage, options } = {}) {
     throw new Error('attachStageInteraction: 需要提供 camera 入口或 getView/setView 的 stage');
   }
 
-  const camera = createCameraBridge(stage);
+  const camera = createCameraBridge(stage, { log: (options && options.log) || null });
   const ctx = {
     canvas,
     camera,
@@ -486,6 +600,8 @@ export function attachStageInteraction({ canvas, stage, options } = {}) {
     window.__WEB__.zoomStats = () => zoomScheduler.stats();
     // 最近一次手势的汇总（含真实 calls）；stats 每轮手势后清零，验收读这个更稳
     window.__WEB__.zoomLast = () => zoomReporter.last();
+    // 当前生效的相机语义（'ortho-2d' / 'orbit-3d'）：验收与排查时不靠猜，直接读
+    window.__WEB__.cameraSemantics = () => camera.semantics;
   }
   const zoomReporter = createZoomReporter(ctx, zoomScheduler);
   const handler = createPointerHandler(ctx, panScheduler, zoomScheduler, zoomReporter);
@@ -511,6 +627,7 @@ export function attachStageInteraction({ canvas, stage, options } = {}) {
     if (typeof window !== 'undefined' && window.__WEB__) {
       delete window.__WEB__.zoomStats;
       delete window.__WEB__.zoomLast;
+      delete window.__WEB__.cameraSemantics;
     }
     canvas.removeEventListener('pointerdown', handler.onDown);
     canvas.removeEventListener('pointermove', handler.onMove);

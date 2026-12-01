@@ -845,6 +845,54 @@ function registerWithHost({ host, PLUGIN_ID, api }) {
  * 插件安装：环境探测 → 装配各职责块 → 宿主注册 → 返回解析入口。
  * 只做编排；具体实现在上面的 createXxx 工厂里。
  */
+/**
+ * 未指定 MIME 时的兜底类型（Cubism 的 moc3 等二进制内容）。
+ *
+ * 为什么要在模块级单独一份：写文件表的函数（putFile）被多个函数调用，
+ *   而各调用方传入的 MIME 常量是在 install() 内定义的局部量 ——
+ *   模块级函数不能依赖它们的可见性，否则会变成运行期 ReferenceError。
+ */
+const DEFAULT_MIME_OCTET = 'application/octet-stream';
+
+/**
+ * 逐字节比较（只在同名时调用，正常包零开销）。
+ * 放在模块级是为了可被单测直接验证 —— 这条判据是"防静默覆盖"的核心，不能被闭包埋掉。
+ */
+function sameBytes(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * 写入文件表；**同名不再静默覆盖**（与 spine 的 pathID 改名是两种不同修法）。
+ *
+ * 为什么不照 spine 那样加 pathID：spine 的 entry.json 是插件自己生成的，名字随便定；
+ *   Cubism 的 model3.json 是**包内原有文件**，它的 FileReferences 写的是原始文件名 ——
+ *   插件改了名，模型就找不到纹理/moc3，除非同时重写 model3.json（那是更大的改动，
+ *   且会改变包内文件的原始语义）。所以这里只能"判断是不是同一份"，不能"改名区分"。
+ *
+ * 同名 + 字节相同 ⇒ 合并（同内容重复出现合法，不报错）
+ * 同名 + 字节不同 ⇒ 抛可读错误（而不是让后写的悄悄赢 —— 那样只表现为"纹理缺失/渲染错乱"，
+ *   日志看不出原因，正是要多轮才能定位的那类静默失败）
+ *
+ * 参数用 `ns` 显式传入而不是闭包取：调用方分布在不同函数里，闭包会让它们各自绑定不同实例。
+ */
+function putFile(files, written, key, bytes, mime, ns) {
+  const prev = written.get(key);
+  if (prev) {
+    if (!sameBytes(prev, bytes)) {
+      throw ns.errors.fail('ULB_ERR_MODEL_BUILD',
+        `包内存在同名资源 ${key} 且内容不同（Cubism 按 model3.json 的原始文件名引用，插件无法改名区分）——当前不支持，需要人工确认用哪一份`);
+    }
+    return key;                          // 同内容重复写入：无害，保留已写的那份
+  }
+  written.set(key, bytes);
+  files.set(key, new Blob([bytes], { type: mime || DEFAULT_MIME_OCTET }));
+  return key;
+}
+
 function install() {
   const hasDom = typeof window !== 'undefined' && typeof document !== 'undefined';
 
@@ -861,43 +909,9 @@ function install() {
   //   所以统一从 globalThis 取即可（node 侧同样落在 globalThis）。
   const NS = (typeof globalThis !== 'undefined' && globalThis.__ULB__) || null;
 
-  /**
-   * 逐字节比较（只在同名时调用，正常包零开销）。
-   * 提到模块级是为了可单测 —— 这条判据是"防静默覆盖"的核心，不能被闭包埋掉。
-   */
-  function sameBytes(a, b) {
-    if (a === b) return true;
-    if (!a || !b || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
-    return true;
-  }
-
-  /**
-   * 写入文件表；**同名不再静默覆盖**（与 spine 的 pathID 改名是两种不同修法）。
-   *
-   * 为什么不照 spine 那样加 pathID：spine 的 entry.json 是插件自己生成的，名字随便定；
-   *   Cubism 的 model3.json 是**包内原有文件**，它的 FileReferences 写的是原始文件名 ——
-   *   插件改了名，模型就找不到纹理/moc3，除非同时重写 model3.json（那是更大的改动，
-   *   且会改变包内文件的原始语义）。所以这里只能"判断是不是同一份"，不能"改名区分"。
-   *
-   * 同名 + 字节相同 ⇒ 合并（同内容重复出现合法，不报错）
-   * 同名 + 字节不同 ⇒ 抛可读错误（而不是让后写的悄悄赢 —— 那样只表现为"纹理缺失/渲染错乱"，
-   *   日志看不出原因，正是要多轮才能定位的那类静默失败）
-   */
-  function putFile(files, written, key, bytes, mime, ns) {
-    const prev = written.get(key);
-    if (prev) {
-      if (!sameBytes(prev, bytes)) {
-        throw ns.errors.fail('ULB_ERR_MODEL_BUILD',
-          `包内存在同名资源 ${key} 且内容不同（Cubism 按 model3.json 的原始文件名引用，插件无法改名区分）——当前不支持，需要人工确认用哪一份`);
-      }
-      return key;                          // 同内容重复写入：无害，保留已写的那份
-    }
-    written.set(key, bytes);
-    files.set(key, new Blob([bytes], { type: mime || MIME_OCTET }));
-    return key;
-  }
-
+  // 同名冲突判定与写入逻辑在模块级（见 sameBytes / putFile 的定义）：
+  //   它们被 createContainerTools 与 buildFileSet 等**多个函数**调用，
+  //   定义在 install() 内会因作用域隔离而取不到（函数声明只在自己的函数体内提升）。
   if (NS) NS.live2dFiles = { sameBytes, putFile };   // live2d 前缀，避免污染共享命名空间
 
   if (!NS || !NS.unityfs || !NS.serialized || !NS.extract) {

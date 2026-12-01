@@ -27,14 +27,15 @@ test('表结构：每条都有全部字段，且 id/kind 不重复', () => {
 });
 
 test('查询接口：未知 kind/id 一律返回 null（绝不回落 spine）', () => {
-  assert.equal(byKind('three'), null, "byKind('three') 必须 null，不许回落到 spine");
+  // 用表里**不存在**的 kind 做探针：三维预留面已进表，不能再拿 'three' 当"未知"
+  assert.equal(byKind('quartz'), null, "byKind('quartz') 必须 null，不许回落到 spine");
   assert.equal(byKind(''), null);
   assert.equal(byKind(null), null);
   assert.equal(byKind('SPINE'), null, '大小写敏感：不许模糊匹配到 spine');
-  assert.equal(byId('three'), null);
-  assert.equal(byIdOrKind('three'), null);
-  assert.equal(stageModeOf('three'), null, "stageModeOf('three') 必须 null");
-  assert.equal(isKnownKind('three'), false);
+  assert.equal(byId('quartz'), null);
+  assert.equal(byIdOrKind('quartz'), null);
+  assert.equal(stageModeOf('quartz'), null, "stageModeOf('quartz') 必须 null");
+  assert.equal(isKnownKind('quartz'), false);
 });
 
 test('已知 kind 的取值与重构前一致（行为零变化的基线）', () => {
@@ -48,20 +49,28 @@ test('已知 kind 的取值与重构前一致（行为零变化的基线）', ()
 
 // ------------------------------------------------------------------ detectKind 层
 
-test('detectKind：kind=three 的条目不许被当成 spine/live2d', async () => {
+test('detectKind：表外 kind（quartz）的条目不许被当成 spine/live2d', async () => {
   const { buildDocument } = await import('../src/web/infra/document.js');
-  const warns = [];
   const doc = await buildDocument({
-    kind: 'three',                 // 未知渲染面
-    id: 'fake-three',
+    kind: 'quartz',                // 表里不存在的渲染面
+    id: 'fake-quartz',
     rootId: 'r', rel: 'x.model',
     name: 'x',
   }, null, { register() {}, resolve: (u) => u });
-  // 三种可接受结果：state=error 且说明"无法判定内容类型"，或抛错。**不可接受：被当成 spine 走通**
+  // 两种可接受结果：state=error 且说明"无法判定内容类型"，或抛错。**不可接受：被当成 spine 走通**
   assert.ok(doc, 'buildDocument 必须返回文档对象');
-  assert.equal(doc.state, 'error', 'kind=three 必须不进入渲染层');
+  assert.equal(doc.state, 'error', '表外 kind 必须不进入渲染层');
   assert.equal(doc.kind, null, 'kind 必须为 null（不许被归一成 spine）');
   assert.ok((doc.warnings || []).length > 0, '必须留下可读原因');
+});
+
+test('三维预留面：表项声明轨道相机，但不接受深链、不声明设置项', () => {
+  const three = byKind('three');
+  assert.ok(three, '三维预留面必须进表（否则 surface.register 会在启动期抛错）');
+  assert.equal(three.id, 'three');
+  assert.equal(three.cameraKind, 'orbit-3d', '相机语义键必须与契约取值一致');
+  assert.equal(three.deepLink, false, '没有真实内容类型，不许接受 ?model= 深链');
+  assert.equal(three.overlay, null, '占位面用舞台画布（不额外占覆盖层）');
 });
 
 // ------------------------------------------------------------------ 注册校验
@@ -78,9 +87,9 @@ test('register：kind 不在表里 ⇒ 启动即抛错（不是等点开才现�
     () => surface.register({ id: 'spine', mount() {} }),
     /必须声明 kind/,
   );
-  // ② kind 不在表里
+  // ② kind 不在表里（用表里确实没有的 kind：三维预留面已进表）
   assert.throws(
-    () => surface.register({ id: 'three', kind: 'three', mount() {} }),
+    () => surface.register({ id: 'quartz', kind: 'quartz', mount() {} }),
     /未在 render\/surfaces\.js 注册/,
   );
   // ③ id 与表项不一致（防 register('spine-v2') 漂移）
