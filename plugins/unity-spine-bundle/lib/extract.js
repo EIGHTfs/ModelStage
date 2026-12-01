@@ -106,6 +106,74 @@
    *   completeImageSize:number,mipCount:number,stream:{offset:number,size:number,path:string}|null,
    *   inline:Uint8Array|null, raw:object}>}
    */
+  /**
+   * 主图解码后的 alpha 通道里是否含**真实透明像素**。
+   *
+   * 为什么不看纹理格式：格式"带 alpha"不等于内容真有 alpha。实测有包主图是 RGBA32，
+   *   但 alpha 整幅都是 255 —— 透明度被美工单独画在 `_AlphaTex` 的灰度里。
+   *   只按格式跳过合成，这类包就会整幅不透明、该透明处显示成黑块。
+   * 提前返回：遇到第一个非 255 就判定有效，正常带 alpha 的图不必扫完。
+   */
+  function alphaIsEffective(rgba) {
+    if (!rgba || !rgba.length) return false;
+    for (let i = 3; i < rgba.length; i += 4) if (rgba[i] !== 255) return true;
+    return false;
+  }
+
+  /**
+   * 从 Material 的 `m_SavedProperties.m_TexEnvs` 建立 `_MainTex pathID → _AlphaTex pathID`。
+   *
+   * 为什么用引用而不是贴图名：同名资源在包里可以有多份且内容不同（实测 `char_x` 与
+   * `char_x[alpha]` 各 2 份、md5 各异）—— 名字无法唯一标识，靠名字必然配错套。
+   * 权威依据只能是 Material 里的 PPtr pathID；该口径与 Python worker 完全一致，
+   * 否则前后端对同一个包会给出不同结论。
+   *
+   * 多个 Material 时只取**同时含 `_MainTex` 与 `_AlphaTex`** 的；同一 `_MainTex`
+   * 被多个 Material 引用时保留先遇到的（顺序稳定）。
+   */
+  function collectAlphaPairs(sf) {
+    const pairs = new Map();
+    for (const obj of NS.serialized.byClass(sf, 21)) {   // 21 = Material
+      let tree;
+      try { tree = NS.typetree.readObject(sf, obj); } catch { continue; }
+      const texenvs = ((tree.m_SavedProperties || {}).m_TexEnvs) || [];
+      const found = new Map();
+      for (const entry of texenvs) {
+        const key = entry && (entry.first !== undefined ? entry.first : entry[0]);
+        const value = entry && (entry.second !== undefined ? entry.second : entry[1]);
+        const keyText = (key && typeof key === 'object')
+          ? String(key.text !== undefined ? key.text : (key.m_String !== undefined ? key.m_String : ''))
+          : String(key === undefined || key === null ? '' : key);
+        const tex = value && value.m_Texture;
+        const pathId = tex && (tex.m_PathID !== undefined ? tex.m_PathID : tex.pathID);
+        if (keyText && pathId !== undefined && pathId !== null) found.set(keyText, String(pathId));
+      }
+      const mainId = found.get('_MainTex');
+      const alphaId = found.get('_AlphaTex');
+      if (mainId && alphaId && !pairs.has(mainId)) pairs.set(mainId, alphaId);
+    }
+    return pairs;
+  }
+
+  /**
+   * 把 `_AlphaTex` 的灰度值写进主图 RGBA 的 alpha 通道。
+   * 尺寸不一致时用**最近邻**（不引入插值模糊，遮罩边缘该硬就硬）。
+   * @returns {{rgba: Uint8Array, scaled: boolean}}
+   */
+  function applyAlphaMask(rgba, width, height, maskRgba, maskWidth, maskHeight) {
+    const out = new Uint8Array(rgba);
+    const scaled = maskWidth !== width || maskHeight !== height;
+    for (let y = 0; y < height; y += 1) {
+      const sy = scaled ? Math.min(maskHeight - 1, Math.floor(y * maskHeight / height)) : y;
+      for (let x = 0; x < width; x += 1) {
+        const sx = scaled ? Math.min(maskWidth - 1, Math.floor(x * maskWidth / width)) : x;
+        // 灰度遮罩三通道相同，取 R 当 alpha
+        out[(y * width + x) * 4 + 3] = maskRgba[(sy * maskWidth + sx) * 4];
+      }
+    }
+    return { rgba: out, scaled };
+  }
+
   function findTextures(sf) {
     if (!NS.typetree) throw NS.errors.fail('ULB_ERR_EXTRACT', '缺少 lib/typetree.js，无法读取 Texture2D 字段');
     // 字段名在类型树里可能是带空格的可读名（如 "image data"），也可能是 m_ 前缀名；
@@ -237,6 +305,7 @@
 
   NS.extract = {
     findMoc3, findTextAssets, findTextures, findNativeCubismFiles,
+    collectAlphaPairs, applyAlphaMask, alphaIsEffective,
     extractAll, textureCompressedBytes, indexOfMagic, decodeUtf8, moc3NameCandidates,
   };
 }

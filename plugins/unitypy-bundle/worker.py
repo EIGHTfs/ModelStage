@@ -27,6 +27,13 @@ import atexit
 import json
 import os
 import re
+
+try:
+    from PIL import Image          # UnityPy 的 .image 是 PIL Image，Pillow 必然已在
+    _HAVE_PIL = True
+except Exception:
+    Image = None
+    _HAVE_PIL = False
 import shutil
 import sys
 import tempfile
@@ -102,10 +109,73 @@ def text_asset_bytes(data):
     return None
 
 
-def texture_png(data, out_path):
+
+def collect_alpha_pairs(env):
+    """扫 Material 的 `m_SavedProperties.m_TexEnvs`，建 `_MainTex pathID → _AlphaTex pathID`。
+
+    为什么用引用而不是贴图名：同一个包里 `char_x` 与 `char_x[alpha]` 各有 2 份同名，
+    且两份内容不同（实测 md5 各异）—— 名字无法唯一标识，靠名字必然配错套。
+    Material 里的 PPtr pathID 才是唯一权威依据。
+
+    多个 Material 时只取**同时含 `_MainTex` 与 `_AlphaTex`** 的；同一个 `_MainTex`
+    被多个 Material 引用时保留先遇到的那个（顺序稳定，不随 set 迭代变化）。
+    """
+    pairs = {}
+    for obj in env.objects:
+        if getattr(obj.type, "name", "") != "Material":
+            continue
+        try:
+            tree = obj.read_typetree()
+        except Exception:
+            continue
+        texenvs = ((tree.get("m_SavedProperties") or {}).get("m_TexEnvs")) or []
+        found = {}
+        for entry in texenvs:
+            key = value = None
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                key, value = entry
+            elif isinstance(entry, dict):
+                key, value = entry.get("first"), entry.get("second")
+            if isinstance(key, dict):
+                key = key.get("m_String") or key.get("name")
+            if not isinstance(value, dict):
+                continue
+            tex = value.get("m_Texture")
+            path_id = tex.get("m_PathID") if isinstance(tex, dict) else None
+            if key and path_id:
+                found[str(key)] = int(path_id)
+        main_id = found.get("_MainTex")
+        alpha_id = found.get("_AlphaTex")
+        if main_id and alpha_id and main_id not in pairs:
+            pairs[main_id] = alpha_id
+    return pairs
+
+
+def _alpha_is_effective(img):
+    """主图的 alpha 通道里是否含**真实透明像素**。
+
+    为什么需要它：光看纹理格式会误判。实测有包的主图是 `RGBA32`（格式上"带 alpha"），
+      但 alpha 通道整幅都是 255 —— 美工把透明度单独画在 `_AlphaTex` 的灰度里。
+      若只按格式跳过合成，这类包就会整幅不透明、该透明处显示成黑块。
+    判据用极值而不是逐像素统计：`getextrema()` 全在 C 层，代价可忽略；
+      最小值仍是 255 ⇒ 整幅没有透明像素 ⇒ 这个 alpha 不可用。
+    """
+    try:
+        low, _high = img.getchannel("A").getextrema()
+    except Exception:
+        return False
+    return low < 255
+
+
+def texture_png(data, out_path, alpha_data=None, warnings=None):
     """Texture2D → PNG 落盘，返回字节数。
 
-    用 Pillow 存（UnityPy 的 .image 已经是 PIL Image，各种压缩格式它自己解过了）。
+    用 Pillow 存（UnityPy 的 `.image` 已经是 PIL Image，各种压缩格式它自己解过了）。
+
+    `alpha_data` 非空时把它的**灰度值**当 alpha 合进主图（`_AlphaTex` 遮罩）。
+    合成与否**按主图 alpha 的实际内容判定**（见 `_alpha_is_effective`），不按纹理格式：
+      主图 alpha 全是 255 ⇒ 这个 alpha 没被用过，用遮罩；
+      主图本来就有透明像素 ⇒ 保留，避免二次乘算把正确 alpha 弄坏。
     """
     img = getattr(data, "image", None)
     if img is None:
@@ -113,6 +183,25 @@ def texture_png(data, out_path):
     # 统一成 RGBA：atlas 的页可能是 RGB，但渲染侧按 RGBA 处理更稳（含 alpha 通道）
     if img.mode != "RGBA":
         img = img.convert("RGBA")
+    if alpha_data is not None:
+        mask = getattr(alpha_data, "image", None)
+        if mask is None:
+            if warnings is not None:
+                warnings.append(f"{getattr(data,'m_Name','?')}: _AlphaTex 无法解码，回退主图")
+        elif _alpha_is_effective(img):
+            # 主图自带可用透明像素：保留，不要再乘一次遮罩
+            pass
+        else:
+            if mask.mode != "RGBA":
+                mask = mask.convert("RGBA")
+            if mask.size != img.size:
+                # 尺寸不一致时最近邻缩放（不引入插值模糊），并记一条 warn 而不是静默
+                if warnings is not None:
+                    warnings.append(
+                        f"{getattr(data,'m_Name','?')}: _AlphaTex 尺寸 {mask.size} ≠ 主图 {img.size}，已最近邻缩放")
+                mask = mask.resize(img.size, Image.NEAREST)
+            # 灰度遮罩三通道相同，取 R 当 alpha
+            img.putalpha(mask.getchannel("R"))
     img.save(out_path, format="PNG")
     return os.path.getsize(out_path)
 
@@ -276,7 +365,14 @@ def _pick_atlas_for_skel(skel, atlases):
     return best or (atlases[0] if atlases else None)
 
 
-def _export_objects(env, out_dir, collector):
+def _export_objects(env, out_dir, collector, warnings_list=None):
+    """导出 TextAsset + Texture2D；主图无 alpha 时用 Material 的 _AlphaTex 合成。
+
+    `warnings_list` 收集"不致命但需要让上层知道"的情况（_AlphaTex 解码失败、尺寸不一致等）——
+    静默降级比报错更难查，所以宁可多记一条。
+    """
+    if warnings_list is None:
+        warnings_list = []
     """遍历对象表，把 TextAsset / Texture2D 导出到 out_dir。
 
     TextAsset 用原字节（含二进制 .skel）；Texture2D 用 Pillow 转 PNG。
@@ -289,6 +385,12 @@ def _export_objects(env, out_dir, collector):
     # 两遍走：
     #   第一遍只收集（TextAsset 读字节、Texture2D 只留 obj 引用，省内存）
     #   第二遍才落盘 —— 因为"要不要加后缀"取决于**同名出现几次**，得先知道全量。
+    # _MainTex → _AlphaTex 的配对（走 Material 的 PPtr，不靠名字；见 collect_alpha_pairs 注释）
+    alpha_pairs = collect_alpha_pairs(env)
+    objects_by_id = {}
+    for each_obj in env.objects:
+        objects_by_id[getattr(each_obj, "path_id", None)] = each_obj
+
     pending_texts = []   # [{orig, payload, path_id}]
     pending_texs = []    # [{orig, obj, path_id}]
     for obj in env.objects:
@@ -343,7 +445,22 @@ def _export_objects(env, out_dir, collector):
         #   早前用 "__tex__<name>.png" 占位、只按第一个 atlas 改名，多 atlas 的包会把
         #   内部前缀漏给用户 —— 实现细节不该出现在产物里。
         data = it["obj"].read()
-        size = texture_png(data, dst)
+        # Material 声明了 _AlphaTex ⇒ 交给 texture_png 决定要不要合成。
+        #   这里不再按纹理格式预筛：格式"带 alpha"不等于内容真有 alpha
+        #   （实测有包主图是 RGBA32 但 alpha 全 255，真正透明度在遮罩灰度里）。
+        alpha_data = None
+        alpha_id = alpha_pairs.get(it["path_id"])
+        if alpha_id:
+            alpha_obj = objects_by_id.get(alpha_id)
+            if alpha_obj is None:
+                warnings_list.append(f'{it["orig"]}: 找不到 _AlphaTex 对象 {alpha_id}，回退主图')
+            else:
+                try:
+                    alpha_data = alpha_obj.read()
+                except Exception as exc:
+                    warnings_list.append(f'{it["orig"]}: _AlphaTex 解码失败（{exc}），回退主图')
+                    alpha_data = None
+        size = texture_png(data, dst, alpha_data, warnings_list)
         if size is None:
             continue
         # 记下宽高：同角色多套外观有同名不同尺寸的贴图，配对时靠它区分
@@ -515,7 +632,8 @@ def resolve(msg):
     _rotate()
 
     collector = _FileCollector()
-    exported = _export_objects(env, out_dir, collector)
+    alpha_warnings = []
+    exported = _export_objects(env, out_dir, collector, alpha_warnings)
     page_to_atlas = _align_atlas_pages(exported, out_dir, collector)
     entry_doc = _build_entry_doc(exported["texts"], collector, page_to_atlas)
     entry_name = _write_entry(out_dir, entry_doc, collector)
@@ -526,6 +644,7 @@ def resolve(msg):
 
     return {
         "ok": True,
+        "warnings": alpha_warnings,
         "prefix": _make_prefix(str(msg.get("rootId") or ""), str(msg.get("rel") or "")),
         "entry": entry_name,
         "files": collector.items,

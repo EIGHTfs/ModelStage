@@ -426,6 +426,8 @@ function install() {
       const pages = parseAtlasPagesDetailed(atlasPick.bytes);
       if (!pages.length) throw NS.errors.fail(NS.errors.CODES.NO_ATLAS, 'atlas 里没有解析到贴图页名');
       const allTextures = NS.extract.findTextures(sf);
+      // 只算一次：Material 数量很少，纹理页可能多页
+      const alphaPairs = NS.extract.collectAlphaPairs(sf);
 
       const files = new Map();
       const textureFiles = [];
@@ -441,11 +443,45 @@ function install() {
         // 取压缩数据（.resS 切片或对象内联）→ 解码成 RGBA（flipY: Unity 自下而上存储，
         //   atlas 坐标自上而下，翻过来才是正确朝向）→ 编 PNG
         const compressed = NS.extract.textureCompressedBytes(tex, resSBytes);
-        const rgba = NS.texdecode.decode(
+        let rgba = NS.texdecode.decode(
           { format: tex.format, width: tex.width, height: tex.height, name: tex.name },
           compressed,
           { flipY: true },
         );
+        // 主图的透明度可能不在它自己的 alpha 通道里：有的包主图是 ETC_RGB4（没有 alpha），
+        //   有的甚至是 RGBA32 但 alpha 整幅 255 —— 两种情况真正的透明度都在 Material
+        //   引用的 `_AlphaTex` 灰度里。所以判据看**内容**（alpha 是否有真实透明像素），不看格式。
+        //   配对只认 Material 的 PPtr pathID —— 同名贴图在包里可以有多份且内容不同，
+        //   名字无法唯一标识（与 Python worker 同一口径，否则前后端结论会漂移）。
+        const alphaId = alphaPairs.get(String(tex.object && tex.object.pathID));
+        if (alphaId && !NS.extract.alphaIsEffective(rgba)) {
+          const alphaTex = allTextures.find(
+            (t) => String(t.object && t.object.pathID) === alphaId,
+          );
+          if (!alphaTex) {
+            ulbLog('warn', `贴图页 ${page}：找不到 _AlphaTex 对象 ${alphaId}，回退主图`);
+          } else {
+            try {
+              const alphaCompressed = NS.extract.textureCompressedBytes(alphaTex, resSBytes);
+              const alphaRgba = NS.texdecode.decode(
+                { format: alphaTex.format, width: alphaTex.width, height: alphaTex.height, name: alphaTex.name },
+                alphaCompressed,
+                { flipY: true },
+              );
+              const masked = NS.extract.applyAlphaMask(
+                rgba, tex.width, tex.height, alphaRgba, alphaTex.width, alphaTex.height,
+              );
+              rgba = masked.rgba;
+              if (masked.scaled) {
+                ulbLog('warn', `贴图页 ${page}：_AlphaTex 尺寸 ${alphaTex.width}x${alphaTex.height} `
+                  + `≠ 主图 ${tex.width}x${tex.height}，已最近邻缩放`);
+              }
+            } catch (e) {
+              // 不中断：回退主图比整包失败更好，但必须留痕
+              ulbLog('warn', `贴图页 ${page}：_AlphaTex 解码失败（${e.code || e.message}），回退主图`);
+            }
+          }
+        }
         let pngBytes;
         try {
           pngBytes = await NS.png.encodePngAsync(rgba, tex.width, tex.height);
