@@ -35,8 +35,8 @@ import { PLUGIN_ROLES, validateEffects } from '../src/server/plugins/registry.mj
 
 /** 契约 §一 的五类角色（A4 值域）—— 单一真相在 registry.mjs 的 PLUGIN_ROLES */
 const ROLES = PLUGIN_ROLES;
-/** 契约 §四 的内容类型（A5 值域） */
-const CONTENT_KINDS = ['spine', 'live2d'];
+/** 契约 §四 的内容类型（A5 值域）：渲染面登记过的 kind 才能作为 produces.kind */
+const CONTENT_KINDS = ['spine', 'live2d', 'gltf'];
 /** 容器类型：只能出现在 fileKinds，不得进 produces.kind（§四） */
 const CONTAINER_KINDS = ['files', 'bundle'];
 /** VFS 前缀形状（VirtualFS 契约 §1.2）：vfs://<providerId>/<rootId>/.../ */

@@ -306,7 +306,9 @@ function publishDocFilesStats() {
  * @returns {string}
  */
 function docFilesPrefixOf(model) {
-  const isContainer = (model && (model.container === 'unityfs' || model.kind === 'bundle'));
+  // 判据是"这是容器单文件"（container 标记），不是"它是不是 Unity 资源包"：
+  //   写死 unityfs 会让 glTF 容器被当成普通目录型条目（文件清单与缓存键都会走错分支）。
+  const isContainer = !!(model && (model.container || model.kind === 'bundle'));
   if (!isContainer) return 'none';
   return `vfs:${state.vfsPrefix || ''}`;
 }
@@ -334,7 +336,7 @@ function docFilesOf(model) {
   const key = docFilesKeyOf(model);
   if (docFilesCache.has(key)) return docFilesCache.get(key).slice();
   // 快路径 1：容器条目 → VFS 前缀（同步；前缀未注册时返回 null 表示"还没解包完"）
-  if (model.container === 'unityfs' || model.kind === 'bundle') {
+  if (model.container || model.kind === 'bundle') {
     const prefix = state.vfsPrefix;
     const listed = prefix ? safeVfsList(prefix) : null;
     if (listed) {

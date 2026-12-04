@@ -26,6 +26,8 @@ import * as memoryGuard from '../app/memory-guard.js';
 import { getSharedVirtualFS } from './vfs.js';
 import { fetchWithRetry, postJson, mapLimit } from './api.js';
 import { histogramFromObjects, isAssetDependencyHistogram, dependencyReason } from '../../shared/bundle-shape.mjs';
+// 容器 kind → 插件 fileKind（与核心同一份）：预筛与 worker 候选都按它判，不再写死 'bundle'
+import { fileKindOfContainer, containerKinds } from '../../shared/container-kind.mjs';
 
 /**
  * @param {{io: object, state: object, limits: object}} deps
@@ -131,7 +133,11 @@ const MAX_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024;
 // 状态耦合：discovered（读清单）、providers、say、emit、workerPool/warmupInflight/capCache。
 function prefilterReason(file) {
   if (!file || !file.rootId || !file.rel) return '缺少 rootId/rel';
-  if (file.rootKind && file.rootKind !== 'bundle') return `资源根类型是 ${file.rootKind}，不是 bundle`;
+  // 根类型只要是我们认识的**容器**就放行：写死 'bundle' 会让 glTF 根在预筛就被判死
+  //   （文案还写着"不是 bundle"，看起来像配置错，实际是新容器没有对应分支）。
+  if (file.rootKind && !containerKinds().includes(String(file.rootKind))) {
+    return `资源根类型是 ${file.rootKind}，不是容器（已知容器：${containerKinds().join('、')}）`;
+  }
   const name = String(file.name || file.rel);
   if (ORDINARY_ASSET_EXT.test(name)) return `后缀是普通模型资产（${name.split('.').pop()}），不可能是资源包`;
   if (typeof file.size === 'number' && file.size === 0) return '文件为空';
@@ -753,7 +759,16 @@ async function materialize(file, opts = {}) {
     //         aijier_3（LZ4，解压后 44MB）同步 resolve 6.8s，主线程最长 longtask 2.8~3.9s；
     //         live2d/z46_2（LZMA，解压后 35MB）走 worker，主线程最长 longtask 仅 462ms。
     //       两个包大小同级，主线程占用差 8 倍以上 —— 差别只在走不走 worker。
-    const bundleCands = providersFor(['bundle']);
+    // 候选按"这个条目的容器 kind"取：写死 'bundle' 会让 glTF 永远进不了 worker 分支
+    //   （即使它本可以：resolve 在 worker 里读不到兄弟文件时会降级成只带主模型）。
+    const containerKind = String(file.rootKind || 'unityfs');
+    const bundleCands = providersFor([fileKindOfContainer(containerKind)]);
+    // worker 的失败原因先存着，等主线程结果出来再决定发"已恢复"还是"真失败"：
+    //   在中间态就报红会让用户以为坏了（画面其实可能马上正常）。
+    // ⚠️ 必须声明在**函数作用域**：下面"主线程也失败"的分支要用它发诊断事件。
+    //   曾经声明在 if (bundleCands.length) 块里 → 块外的引用是 ReferenceError，
+    //   而只有在"worker 没成功、走到主线程兜底"时才会踩到（glTF 首次接入时暴露）。
+    let pendingWorkerError = '';
     // 「没有任何 bundle 插件」≠「所有候选 worker 都不可用」：
     //   候选为空时下面的循环压根不跑，若照旧写死那句结论，就会把"没有插件能处理这个包"
     //   误报成"worker 不可用"，把排查方向带偏到 CSP / worker 加载。
@@ -761,9 +776,6 @@ async function materialize(file, opts = {}) {
     if (bundleCands.length) {
       let fellBack = '';
       let anyProbed = false;   // 有没有任何一个 worker 真的判过"不认这个包"
-      // worker 的失败原因先存着，等主线程结果出来再决定发"已恢复"还是"真失败"：
-      //   在中间态就报红会让用户以为坏了（画面其实可能马上正常）。
-      let pendingWorkerError = '';
       for (const cand of bundleCands) {
         // 有内联字节就直投；否则把 URL 交给 worker 自己拉（主线程零字节搬运）。
         //   ?workerFetch=0 时故意先读一遍，用来量"改造前"那一段的耗时。

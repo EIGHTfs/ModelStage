@@ -12,6 +12,8 @@ import { getSharedVirtualFS } from '../infra/vfs.js';
 import { diagEvent, stageLog, stageStatus } from './status.js';
 // "受支持的渲染面"由元数据表判定（不在这里写死 spine/live2d 枚举）
 import { isKnownKind } from '../render/surfaces.js';
+// 容器 kind → 插件 fileKind 的唯一映射（与核心同一份，避免前端再写一套 if）
+import { fileKindOfContainer } from '../../shared/container-kind.mjs';
 import { formatError, getJson } from '../infra/api.js';
 import { createRootManager } from './root-manager.js';
 // 装载结果上报服务端（契约《条目状态与展示归属》§三）：成功/失败都报，
@@ -117,11 +119,12 @@ function normalizeEntry(model) {
   const legacyBundle = model && model.kind === 'bundle';
   // 只做"已知值归一"，**不再瞎兜底**：
   //   以前非 spine/live2d 一律当 'spine' —— 而容器条目的 kind 可能为 null
-  //   （多个 bundle 插件并存时，解包前无法确定内容类型）⇒ live2d 容器会被当成 spine 走错分支。
+  //   （多个同类插件并存时，解包前无法确定内容类型）⇒ live2d 容器会被当成 spine 走错分支。
   //   现在未知就是 null，由解包产物判（见 expandContainerEntry）；判不出来就明确报错。
   //   判据改成查渲染面元数据表（加新面时这里不用改）。
   const known = isKnownKind(model && model.kind) ? model.kind : null;
-  // container 是"这是容器"的事实，但**不假定它一定在**：旧条目可能只有 kind:'bundle'
+  // container 是"这是容器"的事实，但**不假定它一定在**：旧条目可能只有 kind:'bundle'。
+  //   旧条目的 'bundle' 语义只能落到 unityfs（历史上只有 Unity 资源包这一种容器）。
   const container = (model && model.container) || (legacyBundle ? 'unityfs' : null);
   return { ...model, kind: known, ...(container ? { container } : {}) };
 }
@@ -151,14 +154,18 @@ async function resolveAssetSource(model, name) {
   // 宿主对象启动时就创建了，但插件脚本可能还在注入：装载入口自己等一次。
   //   loadAll 幂等（已装载直接返回，进行中复用同一个 Promise），热路径上就是立即 resolve。
   await host.loadAll();
-  const providers = typeof host.providersFor === 'function' ? host.providersFor(['bundle']) : [];
+  // 容器 kind → 插件 fileKind 的映射与核心同一份（src/shared/container-kind.mjs）：
+  //   写死 'bundle' 会让 glTF 容器永远找不到 provider（它归 fileKinds 'gltf'）。
+  const containerKind = model.container || 'unityfs';
+  const neededFileKind = fileKindOfContainer(containerKind);
+  const providers = typeof host.providersFor === 'function' ? host.providersFor([neededFileKind]) : [];
   if (!providers.length) {
-    // 与"宿主未就绪"分开报：此时是真的没有能处理容器的插件（配置/目录问题）
+    // 与"宿主未就绪"分开报：此时是真的没有能处理这类容器的插件（配置/目录问题）
     return {
       ok: false, entryUrl: null, prefix: null, provider: null,
       // 与 plugin-host 的 reason 同口径：no-provider 是**真实存在**的分类，可直接进文案映射表
       reason: 'no-provider',
-      message: '没有能处理 bundle 容器的插件（检查 config/plugins.json 与 plugins/ 目录）',
+      message: `没有能处理 ${containerKind} 容器的插件（需要 fileKind: ${neededFileKind}；检查 config/plugins.json 与 plugins/ 目录）`,
     };
   }
   stageStatus(`正在解包 ${name}…（首次约 3~4 秒）`, 'info');
@@ -167,7 +174,7 @@ async function resolveAssetSource(model, name) {
     rel: model.rel,
     name: model.name,
     size: model.size,
-    rootKind: 'bundle',   // 容器类型（插件能力声明用它判"能不能读"），不是内容类型
+    rootKind: containerKind,   // 容器类型（插件能力声明用它判"能不能读"），不是内容类型
   });
   // mat.reason 是 plugin-host 给出的结构化原因（no-provider / resolve-failed / memory-guard …），
   //   原样透出给上层记缓存用；没有被编造的分类，缺就是 null
@@ -308,6 +315,27 @@ async function expandContainerEntry(src, name) {
     fetchNote: fetchNote || null,
   }, { level: 'info', src: 'app' });
 
+  if (meta && meta.kind === 'gltf' && meta.model) {
+    // glTF 产物：model 是产物内路径（gltf-scene 的 entry.json 唯一必需字段）。
+    //   animations/contract 属可选，缺了就是缺了 —— **不能**在这里 push warning，
+    //   Document 层"有 warning 即判资源不全"，会让没有动画包的模型直接进入 error 状态。
+    const join = (rel) => joinPrefix(src.prefix, rel);
+    const built = {
+      kind: 'gltf',
+      modelUrl: join(meta.model),
+      modelName: baseName(meta.model),
+      animationsUrl: meta.animations ? join(meta.animations) : null,
+      contractUrl: meta.contract ? join(meta.contract) : null,
+    };
+    diagEvent('container.assets', {
+      prefix: src.prefix || null,
+      modelUrl: built.modelUrl,
+      animationsUrl: built.animationsUrl,
+      contractUrl: built.contractUrl,
+    }, { level: 'info', src: 'app' });
+    return { kind: 'gltf', entry: built };
+  }
+
   if (meta && meta.skeletonFile) {
     const join = (rel) => joinPrefix(src.prefix, rel);
     const texFiles = Array.isArray(meta.textureFiles) ? meta.textureFiles : [];
@@ -415,10 +443,12 @@ async function loadModel(model, name) {
     if (expanded.entry) spineAssets = expanded.entry;
     if (expanded.version) spineVersion = expanded.version;
   }
-  // 到这里还没确定内容类型 ⇒ 明确报错，不猜也不静默走进某个分支
-  if (kind !== 'spine' && kind !== 'live2d') {
+  // 到这里还没确定内容类型 ⇒ 明确报错，不猜也不静默走进某个分支。
+  //   判据用渲染面元数据表（isKnownKind），不再写死 spine/live2d：加新面时这里不用改。
+  if (!isKnownKind(kind)) {
     const why = `无法判定内容类型（kind=${kind === null || kind === undefined ? 'null' : kind}）`
-      + '：非容器条目没有可判定的产物，容器条目也没有 entry.json(skeletonFile) 或 *.model3.json';
+      + '：非容器条目没有可判定的产物，容器条目也没有可被渲染面识别的 entry.json'
+      + '（spine 需要 skeletonFile、live2d 需要 model3.json、gltf 需要 kind+model）';
     stage.unload();
     stageLog('error', `无法装载 ${name}：${why}`, { model: name, kind, reason: 'kind-undetermined' });
     reportEntryResult(model, { result: 'failed', reason: 'kind-undetermined', message: why });

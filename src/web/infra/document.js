@@ -183,6 +183,30 @@ async function fillMotionDurations(doc, ref, baseRef, vfs) {
   motionDurationCache.set(baseRef, out);
 }
 
+/**
+ * glTF：只有模型字节（阶段 1 不读契约材质、不播动画）。
+ *
+ * 为什么这里**不 push** "缺动画/缺契约" 的 warning：Document 层的硬规则是"有 warning 即
+ *   state=error ⇒ 不进渲染"。动画包与渲染契约本就是可选项（插件侧找不到时产出 null），
+ *   把它们当缺陷会让"只有 glb 的模型"永远打不开。
+ */
+async function buildGltfAssets(doc, entry, vfs) {
+  const warn = doc.warnings;
+  const raw = entry.modelUrl || (entry.entry && entry.entry.url) || null;
+  const url = resolveUrl(vfs, raw);
+  if (!url) { warn.push('缺少模型地址（entry.json 的 model / modelUrl）'); return doc; }
+  const bytes = await readBytes(url, '模型', warn);
+  doc.assets.model = {
+    role: 'model',
+    name: entry.modelName || String(raw || '').split('/').pop() || 'model.glb',
+    url,
+    ref: raw,
+    bytes,
+  };
+  doc.assets.entry = doc.assets.model;
+  return doc;
+}
+
 /** Live2D：入口 model3.json 定义（地址已解析；内部引用由 live2d/vfs-settings 在装载时解析） */
 async function buildLive2dAssets(doc, entry, vfs) {
   const warn = doc.warnings;
@@ -257,6 +281,7 @@ export async function buildDocument(entry, deps = {}) {
     //   （不报错、只是后面渲染乱），比直接失败难排得多。
     if (kind === 'spine') await buildSpineAssets(doc, entry, vfs);
     else if (kind === 'live2d') await buildLive2dAssets(doc, entry, vfs);
+    else if (kind === 'gltf') await buildGltfAssets(doc, entry, vfs);
     else throw new Error(`不支持的渲染面「${kind}」：组装分支未在 render/surfaces.js 登记`);
   } catch (e) {
     doc.warnings.push(`组装异常：${(e && e.message) || e}`);

@@ -65,6 +65,33 @@ function validateEffectParams(params, where) {
 }
 
 /**
+ * 归一 plugin.json 的 `listFilter`（可选，用于"容器文件哪个进名册"）。
+ *
+ * 为什么这件事要放进清单而不是插件代码：列举阶段只有"文件名 + 大小"，没有包内字节；
+ *   而 canHandle 依赖包内特征（UnityFS 要看 moc3 / .skel）。把"该怎么过滤"声明成数据，
+ *   核心就能在不执行插件代码、不读包体的前提下过滤，既有插件零风险、新插件也不用改核心。
+ *
+ * 支持的键（不认识的一律丢弃，不报错 —— 未来加键时不至于让老核心拒绝加载插件）：
+ *   preferBasename            同目录存在这个名字（去扩展名、小写比较）的文件时，只列它
+ *   excludeBasenamePrefixes   文件名（去扩展名）以这些前缀开头且紧跟 -_. 或结束 ⇒ 不列
+ * @param {unknown} raw
+ * @returns {{preferBasename: string|null, excludeBasenamePrefixes: string[]}|null}
+ */
+export function sanitizeListFilter(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const preferBasename = typeof raw.preferBasename === 'string' && raw.preferBasename.trim()
+    ? raw.preferBasename.trim()
+    : null;
+  const excludeBasenamePrefixes = Array.isArray(raw.excludeBasenamePrefixes)
+    ? raw.excludeBasenamePrefixes
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim())
+    : [];
+  if (!preferBasename && !excludeBasenamePrefixes.length) return null;
+  return { preferBasename, excludeBasenamePrefixes };
+}
+
+/**
  * 校验 plugin.json 的 `effects[]`（契约 §9.1 / §9.6）。
  *
  * 三条容易漏的语义：
@@ -245,11 +272,18 @@ export function readPluginManifest(pluginsDir, dirName, isFile, disabled, seenEf
     id: pid,
     name: String(m.name || dirName),
     label: m.label ? String(m.label) : null,
-    /** 插件角色（契约 §一）：决定核心把它挂到哪个注册表 */
+    /**
+     * 插件角色（契约 §一）：决定核心把它挂到哪个注册表 */
     provides: m.provides.map(String),
     version: m.version === undefined ? null : m.version,
     assets: Array.isArray(m.assets) ? m.assets.map(String) : [],
     fileKinds: Array.isArray(m.fileKinds) ? m.fileKinds.map(String) : [],
+    /**
+     * 列举过滤声明（可选，缺省 null）：容器文件"哪个进名册"由插件用**数据**声明。
+     *   为什么不让核心去调插件的 canHandle：canHandle 需要包内字节（UnityFS 要读 moc3/.skel），
+     *   列举阶段拿不到字节，调它会一律 false ⇒ 所有资源包从名册消失。语义见 sanitizeListFilter()。
+     */
+    listFilter: sanitizeListFilter(m.listFilter),
     /**
      * 插槽声明（S1-a）：只放**已通过校验**的那几项（名字在目录里、阶段已开放、risk 与目录一致）。
      * 非法项不进这里、也不会让插件消失 —— 而是进 slotErrors。

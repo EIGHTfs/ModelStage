@@ -105,6 +105,26 @@
 
 ---
 
+## 7. three.js（3D 渲染）
+
+```
+组件         three.js（WebGL 3D 引擎）
+版本         r186（npm three@0.186.0，构建产物 build/three.module.js + build/three.core.js）
+权利方       Copyright 2010-2026 Three.js Authors
+协议         MIT
+本仓库位置   plugins/gltf-scene/vendor/three/
+             ├ build/            three.module.js / three.core.js（原样）
+             ├ examples/jsm/     GLTFLoader.js / BufferGeometryUtils.js / SkeletonUtils.js
+             └ LICENSE           MIT 原文
+```
+
+改动说明（只做了 import 路径改写，未改逻辑）：
+上面三个 addon 文件原本 `import ... from 'three'`（依赖包名解析）。本项目零构建、无 import map，
+因此把该裸模块名改写为相对路径 `../../../build/three.module.js`，使浏览器按原生 ESM 直接加载。
+除这三处 import 说明符外，文件内容与 npm 发行版逐字节一致。
+
+---
+
 ## 维护说明
 
 本声明随项目维护更新。若你发现遗漏的第三方组件，请提交 issue 指出。

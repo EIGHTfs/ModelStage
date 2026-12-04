@@ -575,6 +575,8 @@ export function listBundleEntries(cfg, { plugins, unpack = null }) {
   const owned = unpack && typeof unpack.cachedProviders === 'function' ? unpack.cachedProviders() : new Map();
 
   const found = findContainerFiles(cfg.path, plugins.detectBundleContainer, { isIgnored: createIgnoreMatcher(cfg.ignore) });
+  // 插件声明的列举过滤（如 glTF：同目录有 model.glb 时只列它、其余是附件）
+  const listedFiles = applyDeclaredListFilters(found.files, plugins);
   const warnings = [];
   if (found.stopped) {
     warnings.push(`容器列举在「${found.stopped}」处停止，可能有未列出的资源包（已列出 ${found.files.length} 个）`);
@@ -597,15 +599,96 @@ export function listBundleEntries(cfg, { plugins, unpack = null }) {
   }
 
   const entries = [];
-  for (const f of found.files) {
+  for (const f of listedFiles) {
     const provider = providerByContainer.get(f.container || 'unityfs');
     const ownerId = owned.get(`${cfg.id}/${f.rel || f.name}`) || null;
     entries.push(toBundleEntry(cfg, f, provider,
       ownerId ? { id: ownerId, accent: accentById.get(ownerId) || null } : null));
   }
   // skipped 保持旧语义：**根层**「有文件但没探到容器魔数」的数量，不因递归而改变含义
-  const rootLevelContainers = found.files.filter((f) => !f.rel.includes('/')).length;
+  const rootLevelContainers = listedFiles.filter((f) => !f.rel.includes('/')).length;
   return { entries, warnings, skipped: countSkippedFiles(cfg.path, rootLevelContainers) };
+}
+
+/**
+ * 按插件声明的 `listFilter` 过滤容器文件（**只影响"列不列"，不影响读取**）。
+ *
+ * 为什么过滤规则来自插件清单而不是插件代码：列举阶段没有包内字节，canHandle 判不了；
+ *   而"同目录有主模型时其余是附件"这类规则只需要文件名，正好可以声明成数据。
+ *
+ * 规则（逐目录应用，同一种容器 kind 只认一个声明者，多插件声明不同规则时不应用以免互相打架）：
+ *   · preferBasename：该目录里存在这个名字的文件 ⇒ 只列它，其余同类文件算附件
+ *   · excludeBasenamePrefixes：名字以这些前缀开头且紧跟 -_. 或结束 ⇒ 不列
+ * @param {Array<{container: string, name: string, rel: string}>} files 容器文件
+ * @param {{readPlugins: Function}} plugins 插件注册表
+ * @returns {Array} 过滤后的容器文件
+ */
+function applyDeclaredListFilters(files, plugins) {
+  const filtersByFileKind = new Map();
+  for (const meta of plugins.readPlugins()) {
+    if (!meta || !meta.listFilter) continue;
+    for (const fileKind of Array.isArray(meta.fileKinds) ? meta.fileKinds : []) {
+      const key = String(fileKind);
+      if (!filtersByFileKind.has(key)) filtersByFileKind.set(key, []);
+      filtersByFileKind.get(key).push(meta.listFilter);
+    }
+  }
+  // 每种 fileKind 只采纳"恰好一个插件声明"的过滤规则
+  const singleFilterByFileKind = new Map();
+  for (const [fileKind, rules] of filtersByFileKind) {
+    if (rules.length === 1) singleFilterByFileKind.set(fileKind, rules[0]);
+  }
+  if (!singleFilterByFileKind.size) return files;
+
+  /** 文件名去扩展名、小写（与插件侧 basenameWithoutExt 同口径） */
+  const stemOf = (name) => {
+    const base = String(name || '').split('/').pop() || '';
+    const dot = base.lastIndexOf('.');
+    return (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
+  };
+  const dirOfRel = (rel) => {
+    const text = String(rel || '');
+    const cut = text.lastIndexOf('/');
+    return cut >= 0 ? text.slice(0, cut) : '';
+  };
+
+  // 按 (fileKind, 目录) 分组，逐组应用
+  const groups = new Map();
+  for (const file of files) {
+    const fileKind = fileKindOfContainer(file.container || 'unityfs');
+    const filter = singleFilterByFileKind.get(fileKind);
+    if (!filter) continue;                       // 这个 kind 没有声明过滤 ⇒ 原样保留
+    const key = `${fileKind}\u0000${dirOfRel(file.rel || file.name)}`;
+    if (!groups.has(key)) groups.set(key, { filter, list: [] });
+    groups.get(key).list.push(file);
+  }
+
+  const dropped = new Set();
+  for (const { filter, list } of groups.values()) {
+    const preferStem = filter.preferBasename ? String(filter.preferBasename).toLowerCase() : null;
+    if (preferStem) {
+      const preferred = list.find((file) => stemOf(file.name) === preferStem);
+      if (preferred) {
+        // 有主模型 ⇒ 其余同类文件都是它的附件
+        for (const file of list) if (file !== preferred) dropped.add(file);
+        continue;
+      }
+    }
+    for (const file of list) {
+      const stem = stemOf(file.name);
+      for (const rawPrefix of filter.excludeBasenamePrefixes || []) {
+        const prefix = String(rawPrefix).toLowerCase();
+        if (!prefix) continue;
+        const next = stem.charAt(prefix.length);
+        if (stem === prefix || (stem.startsWith(prefix) && (next === '-' || next === '_' || next === '.'))) {
+          dropped.add(file);
+          break;
+        }
+      }
+    }
+  }
+  if (!dropped.size) return files;
+  return files.filter((file) => !dropped.has(file));
 }
 
 /** 目录里「没有容器魔数、因此未列出」的文件数（只做计数，不解析文件头） */

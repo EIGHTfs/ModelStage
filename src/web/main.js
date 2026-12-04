@@ -26,6 +26,7 @@ import { createStageSurface } from './render/surface.js';
 import { createSpineRenderer } from './render/spine.js';
 import { createLive2DRenderer } from './render/live2d.js';
 import { createThreeRenderer } from './render/demo-3d.js';
+import { createGltfRenderer } from './render/gltf.js';
 import { createLive2DStage } from './live2d/stage.js';
 import { attachStageInteraction } from './render/interaction.js';
 import { dom, setStage, stage, state } from './app/context.js';
@@ -148,6 +149,10 @@ function initRenderer() {
   const surface = createStageSurface({ log: (message, level) => stageStatus(message, level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info') });
   surface.register(createSpineRenderer({ stage, onMsaa: applyMsaa }));
   surface.register(createLive2DRenderer({ live2d: ensureLive2DStage() }));
+  // glTF（3D）面：真正会画模型的面。three 只在这个面被激活时动态加载（2D 用户不付这份下载）。
+  surface.register(createGltfRenderer({
+    log: (message, level) => stageStatus(message, level === 'warn' ? 'warn' : 'info'),
+  }));
   // 三维预留面：**注册但不激活**。没有任何内容类型会产出 kind='three'，
   //   所以它不会改变用户可见的默认面；注册它的价值是让"新面插得进来"这件事
   //   处于可运行状态（面元数据、注册校验、相机语义分派全链路都在位）。

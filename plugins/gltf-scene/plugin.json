@@ -1,0 +1,24 @@
+{
+  "id": "gltf-scene",
+  "name": "glTF 场景",
+  "label": "3D",
+  "version": "0.1.0",
+  "accent": "#7c5cd6",
+  "provides": ["asset-provider"],
+  "fileKinds": ["gltf"],
+  "produces": { "kind": "gltf", "entry": "resolve(file)" },
+  "matchPriority": 15,
+  "listFilter": {
+    "preferBasename": "model",
+    "excludeBasenamePrefixes": ["animations", "animation", "weapon", "weapons"]
+  },
+  "files": ["lib/glb.js", "index.js"],
+  "assets": [
+    "vendor/three/build/three.module.js",
+    "vendor/three/build/three.core.js",
+    "vendor/three/examples/jsm/loaders/GLTFLoader.js",
+    "vendor/three/examples/jsm/utils/BufferGeometryUtils.js",
+    "vendor/three/examples/jsm/utils/SkeletonUtils.js",
+    "vendor/three/LICENSE"
+  ]
+}

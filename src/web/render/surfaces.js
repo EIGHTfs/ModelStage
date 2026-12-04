@@ -25,6 +25,11 @@
 export const SURFACES = [
   { id: 'spine', kind: 'spine', label: 'Spine', badge: 'spine', stageMode: 'spine', overlay: null, overlayVisible: false, cameraKind: 'spine', deepLink: true },
   { id: 'live2d', kind: 'live2d', label: 'Live2D', badge: 'live2d', stageMode: 'live2d', overlay: 'canvas', overlayVisible: true, cameraKind: 'live2d', deepLink: true },
+  // glTF 面：真正会画 3D 的那个面（插件 gltf-scene 产出 kind=gltf）。
+  //   cameraKind 用 orbit-3d（相机边界值在 camera/constants.js 的 ORBIT 里），
+  //   相机语义靠相机对象上的 orbitBy 分派（interaction.js 读得到就按轨道走，读不到不会退化成平移）。
+  //   deepLink=true：允许 ?model= 深链直接打开（与 spine/live2d 一致）。
+  { id: 'gltf', kind: 'gltf', label: '3D', badge: 'gltf', stageMode: 'gltf', overlay: null, overlayVisible: false, cameraKind: 'orbit-3d', deepLink: true },
   // 三维预留面：用来证明"新面能注册、相机语义能派发"，本身不含任何 3D 渲染。
   //   默认不使用（没有内容类型会产出 kind=three），deepLink=false 表示不接受 ?model= 深链，
   //   避免它被当成"可以用深链打开的面"而让用户撞到空实现。

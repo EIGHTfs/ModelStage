@@ -165,7 +165,8 @@ export function renderVariantRow(group, c, v, selectedId) {
   //     loadResult      最近一次真实装载尝试的结果
   //   前端**不做任何判定**：不按 kind 猜色、不自己算"能不能装"、不读 localStorage。
   const meta = byKind(m.kind);
-  const kindClass = m.container ? 'bundle' : (meta ? meta.badge : 'spine');
+  // 徽标样式取"内容类型"的 badge；容器标记不再是样式来源（容器也可能是 glTF，写死 bundle 会显示错类型）
+  const kindClass = (meta && meta.badge) || (m.container ? 'bundle' : 'spine');
   const typeBadge = el('span', `tree-type tree-type-${kindClass}`, label);
   const display = (m && m.display) || {};
   if (display.accent) typeBadge.style.setProperty('--badge-accent', String(display.accent));
