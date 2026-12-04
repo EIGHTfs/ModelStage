@@ -71,6 +71,7 @@ function makeFakePlugins() {
         listFilter: {
           preferBasename: 'model',
           excludeBasenamePrefixes: ['animations', 'animation', 'weapon', 'weapons'],
+          nameFromParentDir: true,
         },
       },
     ],
@@ -92,7 +93,7 @@ function loadPlugin() {
   sandbox.globalThis = sandbox;
   sandbox.window = undefined;   // 走 node 分支：不注册到宿主，直接用返回的 api
   vm.createContext(sandbox);
-  for (const file of ['lib/glb.js', 'index.js']) {
+  for (const file of ['glb.js', 'index.js']) {
     const abs = path.join(ROOT, 'plugins', 'gltf-scene', file);
     vm.runInContext(fs.readFileSync(abs, 'utf8'), sandbox, { filename: `gltf-scene/${file}` });
   }
@@ -239,4 +240,40 @@ test('ignore 只影响列举：被忽略目录里的文件仍可被解析（/api
   assert.ok(abs && fs.existsSync(abs), `_app 被 ignore 了，但读取必须仍能解析：${abs}`);
   // 越界防护仍生效（ignore 不得放宽 ../）
   assert.equal(resolveSafe(rootDir, '../outside.glb'), null, '../ 仍必须被拒绝');
+});
+
+// ─────────────────────────────────────────────────────────────── 命名（nameFromParentDir）
+
+test('命名：声明 nameFromParentDir 时条目名取父目录名（同目录同名 model.glb 也能区分）', () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gltf-name-'));
+  for (const character of ['alice', 'anby-demara', 'aria-robot']) {
+    const dir = path.join(rootDir, 'models', character);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'model.glb'), makeGlb());
+    fs.writeFileSync(path.join(dir, 'animations.glb'), makeGlb());
+  }
+  const { entries } = listBundleEntries({ id: 'z', name: 'Z', path: rootDir }, { plugins: makeFakePlugins() });
+  assert.equal(entries.length, 3, '三个角色目录应各出一个条目');
+  assert.deepEqual(entries.map((e) => e.name).sort(), ['alice', 'anby-demara', 'aria-robot'],
+    '条目名必须是父目录名，而不是三个 ' + "'model.glb'");
+  // id / rel 仍由 rel 派生：改名不得动选中态与缓存键
+  assert.equal(new Set(entries.map((e) => e.id)).size, 3, 'id 必须各不相同');
+  assert.deepEqual(entries.map((e) => e.rel).sort(),
+    ['models/alice/model.glb', 'models/anby-demara/model.glb', 'models/aria-robot/model.glb']);
+  assert.equal(entries.every((e) => e.entry && e.entry.name === e.name), true,
+    'entry.name（源文件展示名）要跟着改，否则变体行还是 model.glb');
+});
+
+test('命名：未声明 nameFromParentDir 的根行为不变（名字仍是文件名）', () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gltf-name-off-'));
+  const dir = path.join(rootDir, 'models', 'alice');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'model.glb'), makeGlb());
+  const plugins = makeFakePlugins();
+  const meta = plugins.readPlugins()[0];
+  // 去掉命名声明（保留过滤声明）：用来钉住"这条能力是声明式的、没声明就不发生"
+  plugins.readPlugins = () => [{ ...meta, listFilter: { ...meta.listFilter, nameFromParentDir: false } }];
+  const { entries } = listBundleEntries({ id: 'z', name: 'Z', path: rootDir }, { plugins });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].name, 'model.glb', '没声明就必须保持文件名');
 });

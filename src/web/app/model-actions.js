@@ -540,22 +540,35 @@ function mountEntry(entry, name) {
         skins: Array.isArray(info.skins) ? info.skins.length : 0,
       }, { level: 'info', src: 'app' });
       const isL2D = /^Live2D/.test(String(info.version || ''));
+      const isGltf = String(loadDoc.kind || info.kind || '') === 'gltf';
       const anims = Array.isArray(info.animations) ? info.animations : [];
       const motion = info.motion || anims[0] || '（无动作）';
-      const head = isL2D ? String(info.version) : `Spine ${info.version}`;
-      // 抽成 mountEntry 后没有 model 参数：这里用 name（调用方传入的展示名）
-      stageStatus(`${name} · ${head} · ${anims.length} 动作 · 播放 ${motion}`, 'info');
-      // 运行时组只读：显示本次实际使用的运行时版本（引擎按骨架版本自动选，不可手切）
-      if (state.panel) state.panel.setReadonly('ctl-runtime', `Spine ${info.version}`);
+      // 状态行按**内容类型**分流：2D 面说"版本/动作/播放谁"，3D 面没有动作与骨架版本，
+      //   沿用 2D 文案就会出现 "Spine undefined · 0 动作"（用户看到的是错误信息，不是模型信息）。
+      if (isGltf) {
+        const stats = info.stats || {};
+        stageStatus(`${name} · glTF · ${stats.meshes || 0} 个网格 · ${stats.animations || 0} 个动画`, 'info');
+      } else {
+        const head = isL2D ? String(info.version) : `Spine ${info.version}`;
+        stageStatus(`${name} · ${head} · ${anims.length} 动作 · 播放 ${motion}`, 'info');
+      }
+      // 运行时组只读：显示本次实际使用的运行时（引擎版本由骨架自动选；3D 面是 three 的固定版本）
+      if (state.panel) {
+        state.panel.setReadonly('ctl-runtime', isGltf ? 'three r186' : `Spine ${info.version}`);
+      }
       // 模型加载成功 = "现在真的有资源在用内存了" ⇒ 刷新内存三色条（事件驱动，不轮询）
       refreshStage().catch(() => { /* 取不到数据时组件内部已记 warn 并隐藏 */ });
-      refreshSkinList();
-      fillTransportOptions(info);
-      // 底栏已按新清单落到首项（或模型自报的 motion）⇒ 立刻把"当前动作"缓存对齐，
-      //   否则右栏刷新会读到上一个模型的 id（换模型后右栏无选中项的真因）
-      syncTransportMotionCache();
-      // 缓存对齐后再刷一次右栏，保证"底栏 == 右栏高亮"（两处逐项一致，契约 §一/§七）
-      try { refreshPanelAnimations(); } catch { /* 动作列表刷新失败不影响主流程 */ }
+      // 下面这几步是 2D 面专属（皮肤/动作清单/底栏选项）：3D 会产出空清单，
+      //   照跑一遍只会把"没有动作"刷成面板上的空列表，故跳过。
+      if (!isGltf) {
+        refreshSkinList();
+        fillTransportOptions(info);
+        // 底栏已按新清单落到首项（或模型自报的 motion）⇒ 立刻把"当前动作"缓存对齐，
+        //   否则右栏刷新会读到上一个模型的 id（换模型后右栏无选中项的真因）
+        syncTransportMotionCache();
+        // 缓存对齐后再刷一次右栏，保证"底栏 == 右栏高亮"（两处逐项一致，契约 §一/§七）
+        try { refreshPanelAnimations(); } catch { /* 动作列表刷新失败不影响主流程 */ }
+      }
       document.documentElement.dataset.stageReady = '1';
       // 走到这里才是**真的装载成功**（resolve 成功但 mount 失败的会落到 .catch 里，到不了这行）。
       // 上报服务端：result:'ok' + 实际命中的 provider（`lastMountProvider` 由 loadModel 在 mount 前写入）。

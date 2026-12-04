@@ -10,9 +10,10 @@
   "matchPriority": 15,
   "listFilter": {
     "preferBasename": "model",
-    "excludeBasenamePrefixes": ["animations", "animation", "weapon", "weapons"]
+    "excludeBasenamePrefixes": ["animations", "animation", "weapon", "weapons"],
+    "nameFromParentDir": true
   },
-  "files": ["lib/glb.js", "index.js"],
+  "files": ["glb.js", "index.js"],
   "assets": [
     "vendor/three/build/three.module.js",
     "vendor/three/build/three.core.js",

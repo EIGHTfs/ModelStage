@@ -74,8 +74,10 @@ function validateEffectParams(params, where) {
  * 支持的键（不认识的一律丢弃，不报错 —— 未来加键时不至于让老核心拒绝加载插件）：
  *   preferBasename            同目录存在这个名字（去扩展名、小写比较）的文件时，只列它
  *   excludeBasenamePrefixes   文件名（去扩展名）以这些前缀开头且紧跟 -_. 或结束 ⇒ 不列
+ *   nameFromParentDir         条目名取**父目录名**（同名的 model.glb 遍布各角色目录时，
+ *                             用文件名会让名册把所有角色并成一个名字、分组随之坍缩）
  * @param {unknown} raw
- * @returns {{preferBasename: string|null, excludeBasenamePrefixes: string[]}|null}
+ * @returns {{preferBasename: string|null, excludeBasenamePrefixes: string[], nameFromParentDir: boolean}|null}
  */
 export function sanitizeListFilter(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -87,8 +89,9 @@ export function sanitizeListFilter(raw) {
       .filter((item) => typeof item === 'string' && item.trim())
       .map((item) => item.trim())
     : [];
-  if (!preferBasename && !excludeBasenamePrefixes.length) return null;
-  return { preferBasename, excludeBasenamePrefixes };
+  const nameFromParentDir = raw.nameFromParentDir === true;
+  if (!preferBasename && !excludeBasenamePrefixes.length && !nameFromParentDir) return null;
+  return { preferBasename, excludeBasenamePrefixes, nameFromParentDir };
 }
 
 /**

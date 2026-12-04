@@ -1,4 +1,8 @@
-// plugins/gltf-scene/lib/glb.js —— glTF/GLB 的头部校验与"附件命名"判定（纯函数，无 DOM、无宿主依赖）
+// plugins/gltf-scene/glb.js —— glTF/GLB 的头部校验与"附件命名"判定（纯函数，无 DOM、无宿主依赖）
+//
+// 为什么放在插件根而不是 lib/：node 运行时的插件装载器把「清单里有 lib/ 就必须挂 __ULB__.bytes」
+//   当成装载判据（sentinel 写死成 bytes），本插件只挂 __ULB__.glb 会被判「lib/bytes.js 未能挂载」
+//   而整插件不可用。放根目录既不触发那条判据，也不影响浏览器侧的按序注入。
 //
 // 职责边界：这里只回答两个问题
 //   ① 这堆字节到底是不是 glTF 2.0（.glb 看 12 字节头 + JSON 块首字符；.gltf 看是否 JSON 且 asset.version 以 2 开头）

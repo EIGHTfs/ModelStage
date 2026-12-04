@@ -599,11 +599,26 @@ export function listBundleEntries(cfg, { plugins, unpack = null }) {
   }
 
   const entries = [];
+  // 命名声明（与过滤共用同一份"唯一声明者"规则）：命中 nameFromParentDir 时，条目名取父目录名。
+  //   典型情形：几十个角色目录里都叫 model.glb —— 用文件名会让名册把所有角色归成同一个名字，
+  //   分组（按 name 生成 charKey）随之坍缩成 1 个角色 N 个变体，用户根本分不出点哪个。
+  const singleFilters = singleDeclaredFilters(plugins);
   for (const f of listedFiles) {
-    const provider = providerByContainer.get(f.container || 'unityfs');
+    const containerKindOfFile = f.container || 'unityfs';
+    const provider = providerByContainer.get(containerKindOfFile);
     const ownerId = owned.get(`${cfg.id}/${f.rel || f.name}`) || null;
-    entries.push(toBundleEntry(cfg, f, provider,
-      ownerId ? { id: ownerId, accent: accentById.get(ownerId) || null } : null));
+    const entry = toBundleEntry(cfg, f, provider,
+      ownerId ? { id: ownerId, accent: accentById.get(ownerId) || null } : null);
+    const naming = singleFilters.get(fileKindOfContainer(containerKindOfFile));
+    if (naming && naming.nameFromParentDir) {
+      const parentName = parentDirNameOf(entry.rel);
+      if (parentName) {
+        // 只改"显示名"：id / rel / entry.url 全部保持由 rel 派生，选中态与缓存键不受影响
+        entry.name = parentName;
+        entry.entry = { ...entry.entry, name: parentName };
+      }
+    }
+    entries.push(entry);
   }
   // skipped 保持旧语义：**根层**「有文件但没探到容器魔数」的数量，不因递归而改变含义
   const rootLevelContainers = listedFiles.filter((f) => !f.rel.includes('/')).length;
@@ -623,21 +638,55 @@ export function listBundleEntries(cfg, { plugins, unpack = null }) {
  * @param {{readPlugins: Function}} plugins 插件注册表
  * @returns {Array} 过滤后的容器文件
  */
-function applyDeclaredListFilters(files, plugins) {
-  const filtersByFileKind = new Map();
+/**
+ * 取每种容器 fileKind"恰好由一个插件声明"的 listFilter。
+ *
+ * 为什么只认唯一声明者：两个插件对同一种容器给出不同过滤/命名规则时，任何合并都等于
+ *   替用户做取舍，且结果不可预期（谁后加载谁生效）。宁可两条规则都不生效 —— 表现是
+ *   "名册里多/少几个条目"，比"名字时对时错"容易排查。
+ * @returns {Map<string, object>} fileKind → listFilter
+ */
+function singleDeclaredFilters(plugins) {
+  const collected = new Map();
   for (const meta of plugins.readPlugins()) {
     if (!meta || !meta.listFilter) continue;
     for (const fileKind of Array.isArray(meta.fileKinds) ? meta.fileKinds : []) {
       const key = String(fileKind);
-      if (!filtersByFileKind.has(key)) filtersByFileKind.set(key, []);
-      filtersByFileKind.get(key).push(meta.listFilter);
+      if (!collected.has(key)) collected.set(key, []);
+      collected.get(key).push(meta.listFilter);
     }
   }
-  // 每种 fileKind 只采纳"恰好一个插件声明"的过滤规则
-  const singleFilterByFileKind = new Map();
-  for (const [fileKind, rules] of filtersByFileKind) {
-    if (rules.length === 1) singleFilterByFileKind.set(fileKind, rules[0]);
-  }
+  const single = new Map();
+  for (const [fileKind, rules] of collected) if (rules.length === 1) single.set(fileKind, rules[0]);
+  return single;
+}
+
+/**
+ * 按插件声明的 `listFilter` 过滤容器文件（**只影响"列不列"，不影响读取**）。
+ *
+ * 为什么过滤规则来自插件清单而不是插件代码：列举阶段没有包内字节，canHandle 判不了；
+ *   而"同目录有主模型时其余是附件"这类规则只需要文件名，正好可以声明成数据。
+ *
+ * 规则（逐目录应用）：
+ *   · preferBasename：该目录里存在这个名字的文件 ⇒ 只列它，其余同类文件算附件
+ *   · excludeBasenamePrefixes：名字以这些前缀开头且紧跟 -_. 或结束 ⇒ 不列
+ * @param {Array<{container: string, name: string, rel: string}>} files 容器文件
+ * @param {{readPlugins: Function}} plugins 插件注册表
+ * @returns {Array} 过滤后的容器文件
+ */
+/**
+ * 取根内相对路径的**父目录名**（`a/b/model.glb` → `b`；根层文件 → 空串）。
+ *
+ * 为什么要它：同一套模型会在几十个目录里各放一个同名主文件（如 `models/<角色>/model.glb`），
+ *   用文件名当条目名会让名册把它们并成同一个角色；父目录才是"这一个资产叫什么"。
+ */
+function parentDirNameOf(rel) {
+  const segments = String(rel || '').split('/').filter(Boolean);
+  return segments.length >= 2 ? segments[segments.length - 2] : '';
+}
+
+function applyDeclaredListFilters(files, plugins) {
+  const singleFilterByFileKind = singleDeclaredFilters(plugins);
   if (!singleFilterByFileKind.size) return files;
 
   /** 文件名去扩展名、小写（与插件侧 basenameWithoutExt 同口径） */

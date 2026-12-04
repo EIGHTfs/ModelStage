@@ -28,7 +28,7 @@ function installGltfScene() {
   }
   const GLB = (typeof globalThis !== 'undefined' && globalThis.__ULB__ && globalThis.__ULB__.glb) || null;
   if (!GLB) {
-    if (hasDom) console.warn('[gltf-scene] lib/glb.js 未加载，插件未注册');
+    if (hasDom) console.warn('[gltf-scene] glb.js 未加载，插件未注册');
     return null;
   }
   // 错误码（续用宿主既有的错误码命名空间前缀，同一套码便于前端统一映射文案）

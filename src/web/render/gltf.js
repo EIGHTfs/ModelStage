@@ -256,7 +256,24 @@ export function createGltfRenderer({ log } = {}) {
       if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(loop);
 
       note(`mount 完成：${model.name || 'model'}（${(model.bytes.length / 1048576).toFixed(1)}MB）`);
-      return { kind: 'gltf', camera: camera.info(), model: model.name || null, fitDistance };
+      // 统计量给状态行用（"多少个网格 / 多少个动画"）：只数一遍节点树，代价可忽略。
+      //   不把动画塞进 info.animations —— 那是 2D 面的"可播放动作列表"语义，
+      //   阶段 1 不播动画，塞进去会让底栏出现点不动的选项。
+      let meshCount = 0;
+      let nodeCount = 0;
+      root.traverse((node) => {
+        nodeCount += 1;
+        if (node.isMesh) meshCount += 1;
+      });
+      return {
+        kind: 'gltf',
+        version: 'glTF 2.0',
+        camera: camera.info(),
+        model: model.name || null,
+        fitDistance,
+        animations: [],
+        stats: { meshes: meshCount, nodes: nodeCount, animations: (gltf.animations || []).length },
+      };
     },
     unmount() {
       teardown();
