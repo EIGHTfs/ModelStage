@@ -461,13 +461,21 @@ export function enabledPluginKinds(pluginsDir, switchFile) {
 }
 
 /**
- * 按**魔数**识别资源包容器（kind:"bundle" 的资源根用）。
+ * 按**魔数/文件头**识别容器单文件（返回"容器魔数 kind"，不是插件 fileKind）。
  *
- * 为什么不能按扩展名：Live2D 资源包常是**无扩展名**的单文件，
- *   按扩展名过滤会一个都列不出来。容器标识在文件头，读前 8 字节即可判定，成本可忽略。
+ * 为什么不能只看扩展名：资源包（Live2D 的 Unity 包）常是**无扩展名**的单文件，
+ *   按扩展名过滤会一个都列不出来。容器标识在文件头，读几个字节即可判定，成本可忽略。
+ *
+ * 三种判据（都在文件头，不解析内容）：
+ *   · `UnityFS\0`  → 'unityfs'（Unity 5+ AssetBundle）
+ *   · 前 4 字节 `glTF` → 'gltf'（二进制 glTF，即 .glb）
+ *   · 扩展名 .gltf 且首个非空白字节是 '{' → 'gltf'（JSON 版 glTF 没有二进制魔数，
+ *     只能靠"扩展名 + 确实是 JSON 对象"两道弱判据；内容合法性交给插件的 canHandle 再验）
+ *
+ * 容器 kind → 插件 fileKind 的映射在 src/shared/container-kind.mjs（这里只回答"是什么容器"）。
  *
  * @param {string} abs 文件绝对路径
- * @returns {'unityfs'|null} 'unityfs' = UnityFS AssetBundle（Unity 5+ 的打包格式）
+ * @returns {'unityfs'|'gltf'|null}
  */
 export function detectBundleContainer(abs) {
   let fd = null;
@@ -475,8 +483,18 @@ export function detectBundleContainer(abs) {
     fd = fs.openSync(abs, 'r');
     const buf = Buffer.alloc(8);
     const n = fs.readSync(fd, buf, 0, 8, 0);
-    if (n < 8) return null;
-    if (buf.toString('latin1') === 'UnityFS\0') return 'unityfs';
+    // 至少要有 4 字节才可能判定（空文件 / 极短文件直接不认）
+    if (n < 4) return null;
+    if (n >= 8 && buf.toString('latin1') === 'UnityFS\0') return 'unityfs';
+    if (buf.toString('latin1', 0, 4) === 'glTF') return 'gltf';
+    // JSON 版 glTF：扩展名与首字符双重校验，避免把任意以 '{' 开头的无扩展名文件当模型
+    if (path.extname(abs).toLowerCase() === '.gltf') {
+      for (let i = 0; i < n; i++) {
+        const byte = buf[i];
+        if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) continue; // 跳过前导空白
+        return byte === 0x7b /* '{' */ ? 'gltf' : null;
+      }
+    }
     return null;
   } catch {
     return null;

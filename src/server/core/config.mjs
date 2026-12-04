@@ -25,17 +25,27 @@ export function createConfig(p) {
  *   env 只负责部署差异类的单值（PORT、SPINE_RUNTIME_DIR 等），
  *   不用于增删资源根 —— 结构性列表交给 JSON，避免两套真相源。
  *
- * @returns {Array<{id:string,name:string,path:string,enabled:boolean}>}
+ * @returns {Array<{id:string,name:string,path:string,enabled:boolean,ignore:string[]}>}
  */
 function readConfig() {
   try {
     const cfg = parseJsonc(fs.readFileSync(CONFIG_FILE, 'utf8'), 'config/resources.json');
     const roots = Array.isArray(cfg.roots) ? cfg.roots : [];
-    return roots.filter((r) => r && r.id && r.path && r.enabled !== false);
+    return roots
+      .filter((r) => r && r.id && r.path && r.enabled !== false)
+      // ignore 在这里收口成"字符串数组"：配置是手写的，写成字符串或含 null 都不该让列举层崩。
+      //   语义见 src/server/data/ignore.mjs —— **只影响列表枚举，不影响读文件**。
+      .map((r) => ({ ...r, ignore: normalizeIgnoreField(r.ignore) }));
   } catch (e) {
     log.error('读取 config/resources.json 失败', { err: e.message });
     return [];
   }
+}
+
+/** 根级 ignore 形状归一：只留非空字符串（其余一律忽略，不抛错） */
+function normalizeIgnoreField(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim());
 }
 
 /**

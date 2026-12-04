@@ -8,6 +8,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { SPINE_EXT } from '../assets/probe.mjs';
+// 容器魔数 kind → 插件 fileKind（unityfs→bundle、gltf→gltf）：列举时按它判"有没有插件能读"
+import { fileKindOfContainer } from '../../shared/container-kind.mjs';
+// 根级 ignore：**只影响这里（枚举）**，读取路径（/api/file）不引用它
+import { createIgnoreMatcher } from './ignore.mjs';
 
 /**
  * 已知的「普通文件」扩展名：命中这些就不必探容器魔数（省掉打开文件的代价）。
@@ -37,15 +41,17 @@ function readEntries(abs) {
  *   既有“混合根”能力，也不会把每个文件都打开一遍。
  *
  * @param {object} opts
- * @param {boolean} opts.containersAvailable 是否有启用的插件能读容器（没有则只计数不列出）
+ * @param {Set<string>} opts.containerFileKinds 已启用插件声明的 fileKinds（容器按 kind 翻译后查它）
+ * @param {(rel: string, name: string, isDir: boolean) => boolean} opts.isIgnored 根级 ignore 匹配器
  */
-function collectEntries(abs, relPosix, entries, probe, plugins, containersAvailable) {
+function collectEntries(abs, relPosix, entries, probe, plugins, containerFileKinds, isIgnored) {
   const dirs = [];
   const files = [];
   let hidden = 0;
   for (const e of entries) {
     if (e.name.startsWith('.')) continue;
     const full = path.join(abs, e.name);
+    const childRel = relPosix ? `${relPosix}/${e.name}` : e.name;
     let st;
     try {
       st = fs.statSync(full);
@@ -53,9 +59,13 @@ function collectEntries(abs, relPosix, entries, probe, plugins, containersAvaila
       continue;
     }
     if (e.isDirectory()) {
+      // ignore 先于列出：被忽略的目录不进列表（内容也不会被递归浏览）
+      if (isIgnored(childRel, e.name, true)) continue;
       dirs.push({ name: e.name, type: 'dir' });
       continue;
     }
+    // ignore 对文件同样生效（典型用法：`*.png`、`contract.json`）
+    if (isIgnored(childRel, e.name, false)) continue;
     const ext = path.extname(e.name).toLowerCase();
     const item = { name: e.name, type: 'file', ext, size: st.size };
 
@@ -65,12 +75,14 @@ function collectEntries(abs, relPosix, entries, probe, plugins, containersAvaila
       item.spineVersion = ext === '.skel' ? probe.detectSkelVersion(full) : null;
       item.assetKey = ext === '.atlas' ? probe.detectAtlasKey(full) : null;
     } else if (!KNOWN_FILE_EXT.has(ext)) {
-      // 未知/无扩展名：可能是容器单文件（资源包本质就是打包来的模型）
+      // 未知/无扩展名：可能是容器单文件（资源包/glTF 本质都是"打包来的模型"）
       const container = plugins.detectBundleContainer(full);
       if (container) {
-        if (!containersAvailable) { hidden += 1; continue; }
+        // 每种容器都要"有插件声明能读"才列出来：容器 kind 先翻译成插件 fileKind，
+        //   否则 glTF 会被资源包插件的存在误判成"可读"（或反过来）。
+        if (!containerFileKinds.has(fileKindOfContainer(container))) { hidden += 1; continue; }
         item.container = container;
-        item.rel = relPosix ? `${relPosix}/${e.name}` : e.name;
+        item.rel = childRel;
       }
     }
     files.push(item);
@@ -95,10 +107,13 @@ export function listTree(deps, rootId, rel) {
   const entries = readEntries(abs);
   if (entries && entries.error) return { status: 500, body: { error: entries.error.message } };
 
-  // 有没有启用的插件能读容器：决定"容器单文件"要不要列出来（没有插件就列了也没用）
-  const containersAvailable = plugins.enabledPluginKinds().has('bundle');
+  // 已启用插件声明的 fileKinds：决定"某种容器单文件"要不要列出来（没有插件认就列了也没用）。
+  //   传整份集合而不是单个 'bundle' 布尔值 —— 同一个根可能同时有 Unity 资源包与 glTF。
+  const containerFileKinds = plugins.enabledPluginKinds();
+  // 根级 ignore（只影响本函数产出的列表；/api/file 不走这里，因此被忽略目录仍可被插件读取）
+  const isIgnored = createIgnoreMatcher(cfg.ignore);
   const relPosix = rel.split(path.sep).join('/').replace(/^\/+|\/+$/g, '');
-  const collected = collectEntries(abs, relPosix, entries, probe, plugins, containersAvailable);
+  const collected = collectEntries(abs, relPosix, entries, probe, plugins, containerFileKinds, isIgnored);
 
   const dirs = collected.dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   const files = collected.files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -113,7 +128,8 @@ export function listTree(deps, rootId, rel) {
         dirs,
         files,
         hiddenByPlugin: collected.hidden,
-        note: `本根有 ${collected.hidden} 个容器单文件被隐藏：没有启用的插件声明 fileKind 'bundle'（见 config/plugins.json）`,
+        note: `本根有 ${collected.hidden} 个容器单文件被隐藏：没有启用的插件声明对应 fileKind`
+          + `（已声明：${[...containerFileKinds].join('、') || '无'}；见 config/plugins.json）`,
       },
     };
   }

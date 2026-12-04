@@ -24,6 +24,11 @@ import { encodePath } from '../assets/probe.mjs';
 import { KNOWN_FILE_EXT } from './tree.mjs';
 // 指纹判据只有一份实现：catalog / 上报路由 / 解包路径三处必须同源（INV-D6）
 import { providerFingerprintOf, assetFingerprintOf } from './entry-states.mjs';
+// 容器魔数 kind → 插件 fileKind 的唯一映射（unityfs→bundle、gltf→gltf）：
+//   列举层据此挑插件，不在这里写 `container === 'unityfs' ? 'bundle' : container`。
+import { fileKindOfContainer } from '../../shared/container-kind.mjs';
+// 根级 ignore 匹配器：tree 与 catalog 必须用同一份实现，否则两处过滤结果不一致
+import { createIgnoreMatcher } from './ignore.mjs';
 // 列表显示名缓存：只按 key 存取，本文件不认识任何容器格式（名字的语义归插件）
 import { readDisplayNameCache, lookupDisplayName, displayNameCacheFile } from './display-name-cache.mjs';
 
@@ -351,16 +356,26 @@ function buildLive2DWarnings(fromDef, textureCheck) {
  *   那是确定性的、且解包本来就要做，不需要在列举阶段额外 probe 一遍（每包 116ms × N）。
  * @returns {{id: string|null, kind: string|null, warning: string|null}}
  */
-export function resolveBundleProvider(plugins) {
+export function resolveBundleProvider(plugins, container = 'unityfs') {
+  // 容器魔数 → 插件 fileKind（unityfs→bundle、gltf→gltf，见 shared/container-kind.mjs）。
+  //   缺省按 unityfs 处理：既有调用方与旧配置只认识资源包，语义不变。
+  const requiredFileKind = fileKindOfContainer(container);
   const list = plugins.readPlugins()
-    .filter((p) => Array.isArray(p.fileKinds) && p.fileKinds.includes('bundle'))
+    .filter((p) => Array.isArray(p.fileKinds) && p.fileKinds.includes(requiredFileKind))
     // 优先级只决定**候选列表的先后**（提示用），不决定装载、也不决定颜色：
     //   解包前谁也判不出一个包该归哪个插件，颜色只认"已解包过的实际 pluginId"。
     .sort((a, b) => (Number(b.matchPriority) || 0) - (Number(a.matchPriority) || 0));
   /** 展示用候选（按 matchPriority 降序）：前端拿它拼"归属待解包确定（候选：A、B）" */
   const candidates = list.map((p) => ({ id: p.id, accent: p.accent || null, matchPriority: Number(p.matchPriority) || 0 }));
   if (!list.length) {
-    return { id: null, kind: null, candidates, reason: 'no-provider', warning: '未找到能解包资源包的插件：条目 kind 无法确定' };
+    return {
+      id: null,
+      kind: null,
+      candidates,
+      reason: 'no-provider',
+      // 带上容器种类：根里只有 glTF 而没装 gltf-scene 时，这句话能直接指向"缺哪个插件"
+      warning: `未找到能解包 ${container} 容器的插件（需要的 fileKind: ${requiredFileKind}）：条目 kind 无法确定`,
+    };
   }
   if (list.length > 1) {
     return {
@@ -368,7 +383,7 @@ export function resolveBundleProvider(plugins) {
       kind: null,
       candidates,
       reason: 'multi-provider',
-      warning: `有 ${list.length} 个能解包资源包的插件（${list.map((p) => p.id).join('、')}）：`
+      warning: `有 ${list.length} 个能解包 ${container} 容器的插件（${list.map((p) => p.id).join('、')}）：`
         + '解包前无法确定内容类型，条目 kind 置空，由解包产物（entry.json 的 skeletonFile / model3.json）判定',
     };
   }
@@ -477,7 +492,8 @@ const BUNDLE_SCAN_MAX_HITS = 500;
  *
  * @param {string} rootPath 资源根绝对路径
  * @param {(abs: string) => (string|null)} detectContainer 魔数判定（返回 'unityfs' 或 null）
- * @param {{maxDepth?: number, maxDirs?: number, maxHits?: number}} [opts] 上限覆盖（测试用）
+ * @param {{maxDepth?: number, maxDirs?: number, maxHits?: number, isIgnored?: Function}} [opts]
+ *   上限覆盖（测试用）+ 根级 ignore 匹配器（只过滤枚举，不影响读取）
  * @returns {{files: Array<{name: string, rel: string, container: string, size: number}>,
  *            byDir: Record<string, Array<object>>, stopped: string|null,
  *            stats: {dirs: number, unknownFiles: number, hits: number}}}
@@ -486,6 +502,8 @@ export function findContainerFiles(rootPath, detectContainer, opts = {}) {
   const maxDepth = opts.maxDepth ?? BUNDLE_SCAN_MAX_DEPTH;
   const maxDirs = opts.maxDirs ?? BUNDLE_SCAN_MAX_DIRS;
   const maxHits = opts.maxHits ?? BUNDLE_SCAN_MAX_HITS;
+  // 根级 ignore：与 /api/tree 用同一个匹配器语义（两边不一致时会出现"目录里看不到、却出现在名册"）
+  const isIgnored = typeof opts.isIgnored === 'function' ? opts.isIgnored : () => false;
   const files = [];
   const byDir = {};
   const stats = { dirs: 0, unknownFiles: 0, depthSkipped: 0, hits: 0 };
@@ -510,8 +528,14 @@ export function findContainerFiles(rootPath, detectContainer, opts = {}) {
       if (stopped) return;
       const full = path.join(abs, entry.name);
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) { walk(full, childRel, depth + 1); continue; }
+      if (entry.isDirectory()) {
+        // 被忽略的目录整支不扫：既省时间，也避免里面的容器进入名册
+        if (isIgnored(childRel, entry.name, true)) continue;
+        walk(full, childRel, depth + 1);
+        continue;
+      }
       if (!entry.isFile()) continue;
+      if (isIgnored(childRel, entry.name, false)) continue;
       const ext = path.extname(entry.name).toLowerCase();
       if (ext && KNOWN_FILE_EXT.has(ext)) continue;   // 已知普通文件：不打开、不探魔数
       stats.unknownFiles += 1;
@@ -533,22 +557,25 @@ export function findContainerFiles(rootPath, detectContainer, opts = {}) {
 }
 
 /**
- * 列资源包根下的条目（递归，不再只看根层）。
+ * 列某个根下的容器条目（递归，不再只看根层）。
  *
- * 为什么必须递归：资源包的实际摆法不统一 —— 有的根把包平铺在根层，
+ * 为什么必须递归：容器的实际摆法不统一 —— 有的根把包平铺在根层，
  *   有的按 `<角色名>/<包>` 分目录。只看根层时后者 catalog 条目为 0，
- *   表现是"资源包明明在盘上，模型列表里却没有"。
+ *   表现是"模型明明在盘上，模型列表里却没有"。
+ *
+ * 为什么按容器 kind 分组解析 provider：同一个根里可以同时有 Unity 资源包与 glTF 模型，
+ *   而它们由**不同插件**认领（fileKinds 'bundle' vs 'gltf'）。用一次 provider 覆盖全部文件，
+ *   会让另一类容器认错归属 —— 表现是"文件列出来了但点开必失败"，且不报错。
  *
  * @returns {{entries: Array, warnings: string[], skipped: number}}
  */
 export function listBundleEntries(cfg, { plugins, unpack = null }) {
-  const provider = resolveBundleProvider(plugins);
-  const warnings = provider.warning ? [provider.warning] : [];
   // 已解包过的包 → 实际解出它的插件（展示归属的唯一可信来源）。每次列举只扫一遍缓存目录。
   const accentById = new Map(plugins.readPlugins().map((p) => [p.id, p.accent || null]));
   const owned = unpack && typeof unpack.cachedProviders === 'function' ? unpack.cachedProviders() : new Map();
 
-  const found = findContainerFiles(cfg.path, plugins.detectBundleContainer);
+  const found = findContainerFiles(cfg.path, plugins.detectBundleContainer, { isIgnored: createIgnoreMatcher(cfg.ignore) });
+  const warnings = [];
   if (found.stopped) {
     warnings.push(`容器列举在「${found.stopped}」处停止，可能有未列出的资源包（已列出 ${found.files.length} 个）`);
   }
@@ -557,10 +584,25 @@ export function listBundleEntries(cfg, { plugins, unpack = null }) {
       + '更深的资源包不会被列出');
   }
 
-  const entries = found.files.map((f) => {
+  // 按容器魔数 kind 各解析一次 provider（同种内多插件时保持既有的"kind 置空"语义）。
+  //   'unityfs' 无论本根有没有资源包都解析一次：能力说明（"有 N 个能解的插件"）与根内容无关，
+  //   这个提示是给用户排查"为什么点不开"用的，只在恰好有包时才出现等于把它藏起来。
+  const kindsToResolve = new Set(['unityfs']);
+  for (const f of found.files) kindsToResolve.add(f.container || 'unityfs');
+  const providerByContainer = new Map();
+  for (const kind of kindsToResolve) providerByContainer.set(kind, resolveBundleProvider(plugins, kind));
+  for (const provider of providerByContainer.values()) {
+    // 同一句 warning 可能被多个 kind 重复产出（如"一个 provider 都没有"），只留一条
+    if (provider.warning && !warnings.includes(provider.warning)) warnings.push(provider.warning);
+  }
+
+  const entries = [];
+  for (const f of found.files) {
+    const provider = providerByContainer.get(f.container || 'unityfs');
     const ownerId = owned.get(`${cfg.id}/${f.rel || f.name}`) || null;
-    return toBundleEntry(cfg, f, provider, ownerId ? { id: ownerId, accent: accentById.get(ownerId) || null } : null);
-  });
+    entries.push(toBundleEntry(cfg, f, provider,
+      ownerId ? { id: ownerId, accent: accentById.get(ownerId) || null } : null));
+  }
   // skipped 保持旧语义：**根层**「有文件但没探到容器魔数」的数量，不因递归而改变含义
   const rootLevelContainers = found.files.filter((f) => !f.rel.includes('/')).length;
   return { entries, warnings, skipped: countSkippedFiles(cfg.path, rootLevelContainers) };
@@ -921,7 +963,9 @@ export function createCatalog({ config, spine, live2d, tree, plugins, unpack = n
    * @returns {string[]} 提供者 id 列表（可能是空数组 = 没人认领）
    */
   function candidatesFor(e, byFileKind) {
-    const fileKind = e.container ? 'bundle' : dirKindOf(e.kind);
+    // 容器条目的"形态"是它的容器 kind 翻译后的 fileKind（unityfs→bundle、gltf→gltf），
+    //   而不是写死的 'bundle'：否则 glTF 条目会去匹配资源包插件，归属与颜色全错。
+    const fileKind = e.container ? fileKindOfContainer(e.container) : dirKindOf(e.kind);
     const cands = (fileKind && byFileKind.get(fileKind)) || [];
     // 容器条目在 toBundleEntry 里已经带过一份候选，这里用 fileKinds 的结论覆盖（更全、口径统一）
     return cands.map((p) => String(p.id));
