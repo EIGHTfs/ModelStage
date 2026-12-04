@@ -65,6 +65,9 @@ export function toRootView(list) {
     kind: r.kind || 'spine',
     enabled: r.enabled !== false,
     exists: isDir(r.path),
+    // ignore 必须原样带出来：前端"编辑根"表单靠它回填，写回时靠它不被清空。
+    //   少带这一项的表现是"配了 ignore、保存后又变空"，而列表照旧被无关文件淹没。
+    ignore: Array.isArray(r.ignore) ? r.ignore : [],
   }));
 }
 
@@ -431,6 +434,11 @@ export function createWriteApi({ paths, config, spine, names }) {
       // kind 是可选声明，原样透传（只有它影响扫描策略）
       const root = { id, name, path: dir, enabled: payload.enabled !== false };
       if (payload.kind) root.kind = String(payload.kind);
+      // ignore 同理透传：它是"这个根里哪些目录不参与列表"的唯一声明处。
+      //   漏传的表现不是报错，而是配了等于没配 —— 列表里仍会涌入站点的静态资源。
+      if (Array.isArray(payload.ignore) && payload.ignore.length) {
+        root.ignore = payload.ignore.filter((p) => typeof p === 'string' && p.trim()).map((p) => p.trim());
+      }
       next.push(root);
       return { ok: true, next, changed: { root, merged: next.filter((r) => r.name === name).length > 1 } };
     }
